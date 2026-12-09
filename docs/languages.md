@@ -1,6 +1,6 @@
 # Languages
 
-The model card rates 40 languages. Norwegian is also listed below; the card tested it but did not rate it. Any of them can be transcribed. Translation needs English on one side. The `list_languages` tool returns the same matrix.
+The model card rates 40 languages for ASR. Norwegian also appears, with a Supported quality level, but its ASR and translation cells are unspecified. Any of them can be transcribed. Translation needs English on one side. The `list_languages` tool returns the same matrix.
 
 ## Leading
 

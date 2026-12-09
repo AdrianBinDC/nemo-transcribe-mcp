@@ -32,7 +32,7 @@ Styles:
 translate(path, target_language="", source_language="", wait_seconds=25)
 ```
 
-Returns a translation or a job id. English must be either the source or target language. If `source_language` is empty, the server detects it from the audio. `target_language` defaults to `NEMOTRON_TARGET_LANGUAGE`.
+Returns a translation or a job id. Exactly one side must be English; English-to-English is rejected. If `source_language` is empty, the server detects it from the audio. `target_language` defaults to `NEMOTRON_TARGET_LANGUAGE`.
 
 ### `ask_about_audio`
 
@@ -40,7 +40,7 @@ Returns a translation or a job id. English must be either the source or target l
 ask_about_audio(path, question, start=None, end=None, show_reasoning=False, wait_seconds=25)
 ```
 
-Returns an answer or a job id. `start` and `end` are optional times in seconds. The selected span can be at most about 59 minutes. Set `show_reasoning` to include the model's reasoning before the answer. Audio Q&A was only evaluated in English.
+Returns an answer or a job id. Pass both `start` and `end`, or neither; they are times in seconds. The selected span can be at most about 59 minutes. Set `show_reasoning` to include the model's reasoning before the answer. Audio Q&A was only evaluated in English.
 
 ### `identify_language`
 
@@ -48,7 +48,7 @@ Returns an answer or a job id. `start` and `end` are optional times in seconds. 
 identify_language(path, candidates=None, label_set="fleurs", clip_seconds=10, wait_seconds=25)
 ```
 
-Returns one language label, such as `en_us`. The server listens to about 10 seconds of speech by default, skipping leading silence. `clip_seconds` can be from 1 to 30. Pass `candidates` to restrict the answer to a chosen set of labels.
+Returns one language label, such as `en_us`. The server listens to about 10 seconds of speech by default, skipping leading silence. `clip_seconds` can be from 1 to 30. `label_set` is `fleurs` (default) or `voxlingua`; when `candidates` is provided, it is used instead. Pass `candidates` to restrict the answer to a chosen set of labels.
 
 ### `list_languages`
 

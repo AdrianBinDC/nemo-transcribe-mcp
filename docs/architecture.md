@@ -41,7 +41,9 @@ The model distinguishes up to eight speakers and tags each turn:
 <spk:0> Agreed. Let's say the fourteenth.
 ```
 
-Speaker numbering restarts at `0` on every request. With speaker labels enabled, each piece repeats 10 seconds of audio from the previous piece. The overlapping words show which new label matches which old one. If agreement is under 60% or the match is ambiguous, the transcript gets a `[speaker-join-uncertain]` marker instead of a guess.
+Speaker numbering restarts at `0` on every request. With speaker labels enabled, each piece repeats 10 seconds of audio from the previous piece after a silence cut (5 seconds after a hard cut). The overlapping words show which new label matches which old one. If agreement is under 60% or the match is ambiguous, the transcript gets a `[speaker-join-uncertain <confidence>]` marker instead of a guess.
+
+> **Note:** Speaker tags depend on the model emitting them. The model card's speaker-attribution prompt explicitly asks for `<spk:n>` tags; the server's current transcription prompts do not. If the model does not emit tags, the stitching logic has nothing to match and the transcript comes back untagged. Confirm tags are emitted end-to-end before relying on this feature.
 
 ## Token budgets and retries
 

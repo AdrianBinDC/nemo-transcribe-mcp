@@ -13,7 +13,7 @@ Nemotron Transcribe MCP gives agents ears. Point one at a meeting, podcast, inte
 ## 🎙️ What your agent can do
 
 - **Feed it the whole thing.** Three hours, one call. The server finds natural pauses, splits the audio, and hands back one seamless transcript.
-- **Know who said what.** Up to eight speakers, tracked across the entire recording. If it isn't sure, it says so instead of guessing.
+- **Track who said what.** Up to eight speakers, kept consistent across the whole recording. Uncertain joins are flagged instead of guessed.
 - **Get the transcript you need.** Every "um" for the record (`verbatim`), a clean read for sharing (`clean`), exact URLs and commands for technical talks (`technical`), or unpunctuated `raw_dictation`.
 - **Cross the language barrier.** Detect the spoken language and translate with English on either side. See the [language matrix](docs/languages.md).
 - **Skip to the answer.** "What did they decide in minutes 40–55?" gets an answer, not a transcript to read.
