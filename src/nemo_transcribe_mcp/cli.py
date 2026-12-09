@@ -38,7 +38,7 @@ from nemo_transcribe_mcp.transcribe import (
     prepare_question_span,
     transcribe_prepared_span,
 )
-from nemo_transcribe_mcp.youtube import download_youtube, resolve_audio
+from nemo_transcribe_mcp.youtube import download_youtube, resolve_audio, video_id
 
 log = get_logger("server")
 
@@ -133,8 +133,28 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "prompts_version": prompts_version(),
         }
 
-    def run_job(audio: Path, job_settings: dict[str, object], wait_seconds: float) -> str:
-        outcome = jobs.transcribe(audio, job_settings, wait_seconds=wait_seconds)
+    def resolve_source(path: str) -> tuple[Path, str, str]:
+        audio = audio_file(path)
+        trimmed = path.strip()
+        if video_id(trimmed) is not None:
+            return audio, "youtube", trimmed
+        return audio, "file", str(audio)
+
+    def run_job(
+        audio: Path,
+        job_settings: dict[str, object],
+        wait_seconds: float,
+        *,
+        source_kind: str = "file",
+        source_ref: str | None = None,
+    ) -> str:
+        outcome = jobs.transcribe(
+            audio,
+            job_settings,
+            wait_seconds=wait_seconds,
+            source_kind=source_kind,
+            source_ref=source_ref,
+        )
         if isinstance(outcome, str):
             return outcome
         if outcome.get("state") == "failed":
@@ -176,7 +196,14 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be 0 or more")
         prompt_for(style)
-        return run_job(audio_file(path), settings(speakers, style), wait_seconds)
+        audio, source_kind, source_ref = resolve_source(path)
+        return run_job(
+            audio,
+            settings(speakers, style),
+            wait_seconds,
+            source_kind=source_kind,
+            source_ref=source_ref,
+        )
 
     @server.tool(
         description=(
@@ -214,8 +241,9 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             target_name = translation_name(written)
             detect_source = True
             fallback_source = config.source_language
+        audio, source_kind, source_ref = resolve_source(path)
         return run_job(
-            audio_file(path),
+            audio,
             {
                 "speakers": 0,
                 "style": "translation",
@@ -228,6 +256,8 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
                 "prompts_version": prompts_version(),
             },
             wait_seconds,
+            source_kind=source_kind,
+            source_ref=source_ref,
         )
 
     @server.tool(
@@ -255,7 +285,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             raise ValueError("question is required")
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be 0 or more")
-        audio = audio_file(path)
+        audio, source_kind, source_ref = resolve_source(path)
         start_s, end_s = question_span(media_duration_s(audio), start, end)
         return run_job(
             audio,
@@ -271,6 +301,8 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
                 "prompts_version": prompts_version(),
             },
             wait_seconds,
+            source_kind=source_kind,
+            source_ref=source_ref,
         )
 
     @server.tool(
@@ -296,8 +328,9 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be 0 or more")
         prompt = language_id_prompt(label_set, candidates)
+        audio, source_kind, source_ref = resolve_source(path)
         return run_job(
-            audio_file(path),
+            audio,
             {
                 "speakers": 0,
                 "style": "language_id",
@@ -308,6 +341,8 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
                 "prompts_version": prompts_version(),
             },
             wait_seconds,
+            source_kind=source_kind,
+            source_ref=source_ref,
         )
 
     @server.tool(
@@ -344,6 +379,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         description=(
             "The words from a finished job. "
             "offset and limit return a slice so a long transcript does not flood the chat. "
+            "When truncated, a footer reports the total length and next offset. "
             "Only text is stored."
         ),
         structured_output=False,
@@ -354,7 +390,17 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
     ) -> str:
         if format != "text":
             raise ValueError("only text results are stored")
-        return lookup_job(job_id, lambda: jobs.result(job_id, offset=offset, limit=limit))
+        page = lookup_job(job_id, lambda: jobs.result_page(job_id, offset=offset, limit=limit))
+        text = str(page["text"])
+        if page["has_more"]:
+            next_offset = page["next_offset"]
+            total_chars = page["total_chars"]
+            return (
+                f"{text}\n\n"
+                f"[showing chars {offset}..{next_offset} of {total_chars}; "
+                f'call get_job_result(job_id="{job_id}", offset={next_offset}, limit={limit}) for more]'
+            )
+        return text
 
     @server.tool(
         description="Jobs on this machine, newest first. Use this to recover a job id.",
@@ -362,10 +408,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
     )
     @_tool_errors
     def list_jobs(state: str = "", limit: int = 20) -> str:
-        rows = jobs.list()
-        if state:
-            rows = [row for row in rows if row["state"] == state]
-        return json.dumps(rows[:limit])
+        return json.dumps(jobs.list(state=state.strip().lower(), limit=limit))
 
     @server.tool(
         description=(
