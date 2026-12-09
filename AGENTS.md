@@ -1,34 +1,49 @@
 # Agents
 
-Build from `docs/SPEC.md`. This repo is an MCP server (HTTP client to the model). It does not load weights or start vLLM.
+`nemo-transcribe-mcp` is an MCP server acting as an HTTP client to an already-running Nemotron 3.5 Transcribe vLLM endpoint (`NEMOTRON_BASE_URL`). It does not load model weights or start vLLM.
 
-## This Spark
+## Module map
 
-- Transcribe server: `NEMOTRON_BASE_URL` in `.env`
-- Model: `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4`
-- vLLM 0.32.0, context 65,536, `--max-num-seqs 1`
-- Port 8000 is a different model. Do not send audio there.
-- Serve script: `/home/abolinger/bin/serve-nemotron-3.5-transcribe.sh`
+All package code lives under `src/nemo_transcribe_mcp/`:
 
-## Each call
+- `cli.py` — CLI entrypoint, MCP server/tool registration, stdio and HTTP transports (with ASGI bearer auth and `/healthz`).
+- `jobs.py` — SQLite-backed background job queue, idempotent caching, resumable chunk execution, cancellation, and paged result reads.
+- `transcribe.py` — vLLM chat-completions client, audio preparation/slicing, cutoff detection (`IncompleteTranscript`), and recursive halving retry.
+- `plan.py` — Chunk planning at silence boundaries, speech-window selection, transcript stitching, and cross-chunk speaker label alignment.
+- `audio.py` — `ffmpeg` helpers for 16 kHz mono 16-bit PCM normalization, PCM slicing, and `silencedetect`.
+- `tokens.py` — Context window math (`65536` context, `12.5` audio tokens/s, `512` token pad) and audio Q&A reasoning-budget span checks (`16384` tokens, ~22 min).
+- `prompts.py` — Cached loader and formatters for versioned prompt templates in `prompts.yaml`.
+- `languages.py` — Language matrix, locale lookup, translation pair validation, and low-confidence language-ID notes from `languages.yaml`.
+- `youtube.py` — Local path confinement (`AUDIO_ROOT`), YouTube URL parsing, and `yt-dlp` audio caching under `WORK_ROOT`.
+- `config.py` — Precedence-ordered configuration loading (environment, `.env`, `config.toml`) and defaults.
+- `setupcheck.py` — `init` and `doctor` CLI commands (endpoint/model probing, `ffmpeg` check, config setup).
+- `logsetup.py` — Structured JSON/text logging with bearer-token and secret redaction.
 
-- Normalize to 16 kHz mono 16-bit PCM before upload. One audio file per request.
-- `max_tokens = 65536 - ceil(seconds × 12.5) - pad`. This prompt was about 60 tokens. The test used a 512 pad as spare room. Do not send a fixed 16,384.
-- `finish_reason: length` means the transcript was cut off.
-- Speaker tags are `<spk:0>` … `<spk:7>`. Numbers start over on every request. The model does not write markdown.
-- Word times did not return here. The CTC middleware is loaded, but this checkpoint has no `adapter_path`, so a 200 with no `ctc_timestamps` is not word times. Do not write SRT or VTT. For subtitles, use another model.
+## Model and endpoint constraints
 
-## Long files
+- **Audio format:** Normalize to 16 kHz mono 16-bit PCM (`pcm_s16le`) before upload; send one audio file per request.
+- **Token budget:** `max_tokens = 65536 - ceil(seconds * 12.5) - 512`. Do not send a fixed `16384` for transcription/translation. Audio Q&A uses the model's `16384`-token reasoning budget, which caps a single question span at ~22 minutes.
+- **Cutoffs:** `finish_reason == "length"` means the transcript was cut off. Treat it as incomplete (`IncompleteTranscript`), split the span in half, and retry.
+- **Speakers:** Speaker tags are `<spk:0>` .. `<spk:7>` and restart at `0` on every request. The model does not write markdown. Across chunks, match speaker labels over the overlap; mark uncertain joins with `[speaker-join-uncertain]`.
+- **Timestamps:** Word timestamps are not returned by this server. Do not generate SRT or VTT subtitles.
+- **Long files:** Cap each chunk at 55 minutes (`3300` s). Run `silencedetect` and cut at the longest pause in the last 20% of the window (falling back to a relaxed silence pass or a 5 s hard-cut overlap). Speaker jobs repeat 10 s of audio at each join for cross-chunk speaker alignment.
 
-- Cap a piece at about 55 minutes. One `silencedetect` pass, then cut at the longest pause in the last 20% of that window.
-- Speaker jobs repeat 10 seconds at each join. Matching those labels across pieces is not done yet.
-- A 2 hour 47 minute show took 18 minutes of model time, one request at a time.
+## Verification
+
+Tests require `ffmpeg` but do not require a running model or GPU. Run before committing or opening a PR:
+
+```bash
+uv run pytest --cov=nemo_transcribe_mcp --cov-report=term-missing
+uv run ruff check .
+uv run ruff format --check .
+uv run vulture
+npm run check:yaml
+```
+
+Coverage must stay at or above the `fail_under` floor in `pyproject.toml` (82%), with zero Ruff or Vulture findings.
 
 ## Do not publish
 
-- `tests/audio/` is gitignored. Do not commit audio or transcripts.
-- Do not put episode titles, politician names, or partisan show names in GitHub text.
-
-## Not built yet
-
-MCP package, stitching speakers across pieces, jobs, sites other than YouTube, prompt files, init/doctor.
+- `tests/audio/` is gitignored. Do not commit audio files or transcripts.
+- Do not put episode titles, politician names, or partisan show names in commits, PRs, issues, or docs.
+- Do not include personal or machine-specific local paths in commits, PRs, issues, or docs.

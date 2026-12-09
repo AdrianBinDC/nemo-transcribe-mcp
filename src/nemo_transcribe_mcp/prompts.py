@@ -1,8 +1,10 @@
+import functools
 from importlib.resources import files
 
 import yaml
 
 
+@functools.lru_cache(maxsize=1)
 def _table() -> dict:
     raw = files("nemo_transcribe_mcp").joinpath("prompts.yaml").read_text(encoding="utf-8")
     loaded = yaml.safe_load(raw)

@@ -1,6 +1,10 @@
+import yaml
+
+from nemo_transcribe_mcp import prompts
 from nemo_transcribe_mcp.prompts import (
     language_id_prompt,
     prompt_for,
+    prompts_version,
     system_for,
     translation_prompt,
 )
@@ -70,3 +74,27 @@ def test_caller_labels_use_the_short_card_prompt() -> None:
     assert language_id_prompt("fleurs", ["en", "fr"]) == (
         "Identify the spoken language. Respond with exactly one label from en, fr and nothing else."
     )
+
+
+def test_prompts_table_is_cached_and_can_be_cleared(monkeypatch) -> None:
+    calls = 0
+    real_safe_load = yaml.safe_load
+
+    def counting_safe_load(stream):
+        nonlocal calls
+        calls += 1
+        return real_safe_load(stream)
+
+    monkeypatch.setattr(prompts.yaml, "safe_load", counting_safe_load)
+    prompts._table.cache_clear()
+    try:
+        assert prompt_for("verbatim") == CARD_VERBATIM
+        assert prompt_for("clean") == CARD_CLEAN
+        assert prompts_version()
+        assert calls == 1
+
+        prompts._table.cache_clear()
+        assert prompts_version()
+        assert calls == 2
+    finally:
+        prompts._table.cache_clear()
