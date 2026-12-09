@@ -14,7 +14,7 @@ from nemo_transcribe_mcp.plan import Silence
 from nemo_transcribe_mcp.transcribe import (
     IncompleteTranscript,
     answer_text,
-    prepare_clip,
+    prepare_language_clip,
     transcribe_file,
     transcribe_prepared_span,
 )
@@ -217,7 +217,7 @@ def test_a_language_clip_keeps_only_the_first_seconds(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
 
-    spans = prepare_clip(longer, work, max_seconds=1)
+    spans = prepare_language_clip(longer, work, length_s=1)
 
     assert spans[0][0] == 0.0
     assert spans[0][1] == pytest.approx(1.0, abs=0.05)

@@ -29,10 +29,6 @@ def prompt_for(style: str) -> str:
     raise KeyError(f"{style} prompt is missing from prompts.yaml")
 
 
-def verbatim_prompt() -> str:
-    return prompt_for("verbatim")
-
-
 def translation_prompt(target_language: str) -> str:
     return prompt_for("translation").format(target_language=target_language)
 
