@@ -6,24 +6,28 @@
 [![MCP](https://img.shields.io/badge/MCP-server-111111.svg)](https://modelcontextprotocol.io)
 [![uv](https://img.shields.io/badge/packaging-uv-DE5FE9.svg)](https://docs.astral.sh/uv/)
 
-**Turn hours of audio into transcripts your agent can use.**
+**Your agent can read a 300-page PDF. Hand it a three-hour recording and it's stuck.**
 
-An [MCP](https://modelcontextprotocol.io) server for NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B). Transcribe multi-hour recordings, keep up to eight speakers straight, translate, identify languages, and ask questions about any moment. It connects to a vLLM endpoint you already run; audio stays on your machine or LAN.
+Nemotron Transcribe MCP gives agents ears. Point one at a meeting, podcast, interview, or YouTube link, and it can transcribe it, track who said what, translate it, or answer questions about it. It's an [MCP](https://modelcontextprotocol.io) server for NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), running against a vLLM endpoint you host, so **the audio never leaves your machine or LAN.**
 
-## 🎙️ What you can do
+## 🎙️ What your agent can do
 
-- **Transcribe hours of audio.** Pass a local file or YouTube link. Long recordings are split at natural pauses and stitched back into one transcript.
-- **Keep speakers straight.** Label up to eight speakers and match their identities across chunks. Uncertain joins are flagged instead of guessed.
-- **Choose the transcript style.** Keep every filler with `verbatim`, remove verbal clutter with `clean`, preserve technical strings with `technical`, or produce unpunctuated `raw_dictation`.
-- **Translate and identify languages.** Detect the spoken language and translate with English on either side. See the [language matrix](docs/languages.md).
-- **Ask about a recording.** Get an answer from a full clip or a specific time range without reading the whole transcript.
-- **Hand off long jobs.** Background processing, cached repeat requests, resumable jobs, paged results, and cancellation keep long work agent-friendly.
+- **Feed it the whole thing.** Three hours, one call. The server finds natural pauses, splits the audio, and hands back one seamless transcript.
+- **Know who said what.** Up to eight speakers, tracked across the entire recording. If it isn't sure, it says so instead of guessing.
+- **Get the transcript you need.** Every "um" for the record (`verbatim`), a clean read for sharing (`clean`), exact URLs and commands for technical talks (`technical`), or unpunctuated `raw_dictation`.
+- **Cross the language barrier.** Detect the spoken language and translate with English on either side. See the [language matrix](docs/languages.md).
+- **Skip to the answer.** "What did they decide in minutes 40–55?" gets an answer, not a transcript to read.
+- **Built for long jobs.** Work runs in the background, picks up where it left off after an interruption, and returns results in pages your agent can actually read.
 
-## ✨ See it in action
+## ✨ What it looks like
+
+An illustrative session:
 
 ```text
 You:   Transcribe ~/audio/team-offsite.m4a and label who's talking.
-Agent: <spk:0> Okay, let's start with the launch date.
+Agent: That's a long one. I've started a background job and will check back.
+       ...
+       <spk:0> Okay, let's start with the launch date.
        <spk:1> I'd push it a week. QA needs more time.
        <spk:0> Agreed. Let's say the fourteenth.
 
@@ -31,9 +35,9 @@ You:   Between minutes 40 and 55, what did they decide about the launch date?
 Agent: They agreed to move the launch to the fourteenth.
 ```
 
-**Real-world speed:** A 2 h 47 min podcast with speaker labels took about 18 minutes on an NVFP4 checkpoint on a DGX Spark (GB10), vLLM 0.32.0—about **9× real time**.
+**A 2 h 47 min podcast, speaker-labelled, in about 18 minutes.** That's roughly **9× real time** on a DGX Spark (GB10) running the NVFP4 checkpoint with vLLM 0.32.0.
 
-## ⚡ Quick start
+## ⚡ Up and running in three commands
 
 You need a running Nemotron 3.5 Transcribe endpoint (see the [model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) for `vllm serve`). This server does not start the model. Settings go in `.env`; [`.env.example`](.env.example) documents each one.
 
@@ -109,7 +113,7 @@ See the [full tool reference](docs/tools.md) for inputs, defaults, styles, and t
 - [Language matrix](docs/languages.md): transcription, translation, and language-ID support.
 - [Tool reference](docs/tools.md): every input, output, style, and job operation.
 
-## ⚠️ Limitations
+## ⚠️ What it doesn't do (yet)
 
 - No word timestamps yet, so no SRT/VTT output.
 - Not yet exposed: vocabulary hints, nearest-speaker-only transcription, and PII tagging.
