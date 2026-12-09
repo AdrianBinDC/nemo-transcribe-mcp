@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -13,8 +14,10 @@ from nemo_transcribe_mcp.config import Config
 from nemo_transcribe_mcp.plan import Silence
 from nemo_transcribe_mcp.transcribe import (
     IncompleteTranscript,
+    _post_transcript,
     answer_text,
     prepare_language_clip,
+    prepare_question_span,
     transcribe_file,
     transcribe_prepared_span,
 )
@@ -562,3 +565,154 @@ def test_missing_file_names_the_path(tmp_path: Path) -> None:
             config=SPARK,
             transport=httpx.MockTransport(lambda request: httpx.Response(500)),
         )
+
+
+def test_prepare_question_span_normalizes_only_requested_slice(tmp_path: Path) -> None:
+    source = tmp_path / "three_seconds.wav"
+    with wave.open(str(source), "w") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 16000 * 3)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    spans = prepare_question_span(source, work, 1.0, 2.0)
+
+    assert len(spans) == 1
+    assert spans[0][0] == 0.0
+    assert spans[0][1] == pytest.approx(1.0, abs=0.05)
+    with wave.open(str(work / "norm.wav"), "r") as norm:
+        duration_s = norm.getnframes() / norm.getframerate()
+        assert duration_s == pytest.approx(1.0, abs=0.05)
+
+
+def test_transient_http_503_retries_and_succeeds(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, text="overloaded")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "recovered"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    text = transcribe_prepared_span(
+        source,
+        tmp_path,
+        0.0,
+        1.0,
+        config=SPARK,
+        cancelled=threading.Event(),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert text == "recovered"
+    assert calls == 2
+
+
+def test_transient_connect_error_retries_and_succeeds(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("connection reset", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "back online"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    text = transcribe_prepared_span(
+        source,
+        tmp_path,
+        0.0,
+        1.0,
+        config=SPARK,
+        cancelled=threading.Event(),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert text == "back online"
+    assert calls == 2
+
+
+def test_http_400_fails_immediately_without_retrying(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, text="bad request")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        transcribe_prepared_span(
+            source,
+            tmp_path,
+            0.0,
+            1.0,
+            config=SPARK,
+            cancelled=threading.Event(),
+            transport=httpx.MockTransport(handler),
+        )
+
+    assert calls == 1
+
+
+def test_cancel_aborts_retry_wait_immediately(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+    wav = source.read_bytes()
+    cancelled = threading.Event()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        threading.Timer(0.05, cancelled.set).start()
+        return httpx.Response(503, text="busy")
+
+    started = time.monotonic()
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(RuntimeError, match="aborted"),
+    ):
+        _post_transcript(
+            client,
+            SPARK,
+            f"{SPARK.base_url}/chat/completions",
+            {},
+            wav,
+            1.0,
+            "verbatim",
+            cancelled=cancelled,
+            max_attempts=3,
+            retry_backoff_s=10.0,
+        )
+
+    assert time.monotonic() - started < 1.0
+    assert calls == 1

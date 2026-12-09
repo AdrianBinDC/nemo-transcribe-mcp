@@ -35,6 +35,7 @@ from nemo_transcribe_mcp.transcribe import (
     media_duration_s,
     prepare_language_clip,
     prepare_pieces,
+    prepare_question_span,
     transcribe_prepared_span,
 )
 from nemo_transcribe_mcp.youtube import download_youtube, resolve_audio
@@ -402,28 +403,51 @@ def main() -> None:
     )
     log.info("server_started", host=urlparse(config.base_url).hostname or "")
 
-    def prepare(path: Path, settings: dict[str, object], work: Path) -> None:
+    def prepare(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> None:
         if settings.get("style") != "translation" or not settings.get("detect_source"):
             return
-        spans = prepare_language_clip(path, work, length_s=10)
+        spans = prepare_language_clip(path, work, length_s=10, cancelled=cancelled)
         label = transcribe_prepared_span(
             path,
             work,
             spans[0][0],
             spans[0][1],
             config=config,
-            cancelled=threading.Event(),
+            cancelled=cancelled,
             style="language_id",
             prompt=language_id_prompt(),
         )
         apply_detected_source(settings, label)
 
-    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+    def plan(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> list[tuple[float, float]]:
         if settings.get("style") == "language_id":
-            return prepare_language_clip(path, work, length_s=float(settings["clip_seconds"]))
+            return prepare_language_clip(
+                path, work, length_s=float(settings["clip_seconds"]), cancelled=cancelled
+            )
         if settings.get("style") == "audio_qa":
-            return [(float(settings["start_s"]), float(settings["end_s"]))]
-        return prepare_pieces(path, work, speakers=int(settings["speakers"]) >= 2)
+            return prepare_question_span(
+                path,
+                work,
+                float(settings["start_s"]),
+                float(settings["end_s"]),
+                cancelled=cancelled,
+            )
+        return prepare_pieces(
+            path,
+            work,
+            speakers=int(settings["speakers"]) >= 2,
+            cancelled=cancelled,
+        )
 
     def piece(path, settings, start, end, cancelled, work) -> str:
         try:
@@ -454,6 +478,9 @@ def main() -> None:
         work_root=Path(config.work_root) if config.work_root else None,
     )
     try:
+        resumed = jobs.resume_queued()
+        if resumed:
+            log.info("jobs_resumed", count=resumed)
         server = build_server(jobs, config)
         if config.transport == "stdio":
             server.run(transport="stdio")
