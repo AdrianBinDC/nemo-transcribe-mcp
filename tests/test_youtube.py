@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from nemo_transcribe_mcp.cli import build_server
 from nemo_transcribe_mcp.config import Config
@@ -78,12 +79,10 @@ async def test_transcribe_tells_the_caller_when_the_link_is_not_youtube(tmp_path
         transcribe_piece=lambda *args: "nope",
     )
     server = build_server(jobs, Config(base_url="http://127.0.0.1:8010/v1", model="m", api_key=""))
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(ToolError) as raised:
         await server.call_tool(
             "transcribe", {"path": "https://example.com/talk.mp3", "wait_seconds": 1}
         )
-    assert (
-        str(raised.value.__cause__)
-        == "Only a YouTube link works. Pass a file path for other audio."
-    )
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "Only a YouTube link works. Pass a file path for other audio." in str(raised.value)
     jobs.close()

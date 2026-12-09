@@ -5,6 +5,7 @@ import wave
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from nemo_transcribe_mcp.cli import build_server
 from nemo_transcribe_mcp.config import Config
@@ -125,12 +126,13 @@ async def test_speakers_with_technical_style_is_rejected(tmp_path: Path) -> None
     )
     server = build_server(jobs, _config())
 
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(ToolError) as raised:
         await server.call_tool(
             "transcribe",
             {"path": str(audio), "style": "technical", "speakers": 2, "wait_seconds": 2},
         )
-    assert str(raised.value.__cause__) == "speakers cannot be combined with style technical"
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "speakers cannot be combined with style technical" in str(raised.value)
 
     jobs.close()
 
@@ -300,7 +302,7 @@ async def test_translate_rejects_two_non_english_languages(tmp_path: Path) -> No
     )
     server = build_server(jobs, _config())
 
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(ToolError) as raised:
         await server.call_tool(
             "translate",
             {
@@ -310,8 +312,9 @@ async def test_translate_rejects_two_non_english_languages(tmp_path: Path) -> No
                 "wait_seconds": 2,
             },
         )
-    assert str(raised.value.__cause__) == (
-        "Polish to Thai is not supported. The source or destination must be English."
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "Polish to Thai is not supported. The source or destination must be English." in str(
+        raised.value
     )
     jobs.close()
 
@@ -325,9 +328,10 @@ async def test_ask_about_audio_requires_a_question(tmp_path: Path) -> None:
         transcribe_piece=lambda path, settings, start, end, cancelled, work: "nope",
     )
     server = build_server(jobs, _config())
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(ToolError) as raised:
         await server.call_tool("ask_about_audio", {"path": str(audio), "question": "  "})
-    assert str(raised.value.__cause__) == "question is required"
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "question is required" in str(raised.value)
     jobs.close()
 
 
@@ -488,4 +492,84 @@ async def test_list_languages_returns_the_support_levels(tmp_path: Path) -> None
     french = next(row for row in rows if row["name"] == "French")
     assert french["level"] == "leading"
     assert french["translate"] == "yes"
+    jobs.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", ["get_job_status", "get_job_result", "cancel_job"])
+async def test_unknown_job_id_returns_a_tool_error(tmp_path: Path, tool_name: str) -> None:
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda path, settings, work: [(0.0, 1.0)],
+        transcribe_piece=lambda *args: "",
+    )
+    server = build_server(jobs, _config())
+
+    with pytest.raises(ToolError) as raised:
+        await server.call_tool(tool_name, {"job_id": "j_missing"})
+
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "Unknown job_id: j_missing" in str(raised.value)
+    jobs.close()
+
+
+@pytest.mark.anyio
+async def test_missing_file_returns_a_tool_error(tmp_path: Path) -> None:
+    missing = tmp_path / "nope.wav"
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda path, settings, work: [(0.0, 1.0)],
+        transcribe_piece=lambda *args: "",
+    )
+    server = build_server(jobs, _config())
+
+    with pytest.raises(ToolError) as raised:
+        await server.call_tool("transcribe", {"path": str(missing), "wait_seconds": 1})
+
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert str(missing) in str(raised.value)
+    jobs.close()
+
+
+@pytest.mark.anyio
+async def test_failed_job_returns_its_failure_message_as_a_tool_error(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+
+    def boom(*args) -> str:
+        raise RuntimeError("transcript was cut off: partial words")
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda path, settings, work: [(0.0, 1.0)],
+        transcribe_piece=boom,
+    )
+    server = build_server(jobs, _config())
+
+    with pytest.raises(ToolError) as raised:
+        await server.call_tool("transcribe", {"path": str(audio), "wait_seconds": 2})
+
+    assert not isinstance(raised.value, UnexpectedToolError)
+    assert "transcript was cut off: partial words" in str(raised.value)
+    jobs.close()
+
+
+@pytest.mark.anyio
+async def test_unexpected_crash_stays_an_unexpected_tool_error(tmp_path: Path) -> None:
+    def broken_fetch(url: str) -> Path:
+        raise TypeError("internal detail that should not reach the client")
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda path, settings, work: [(0.0, 1.0)],
+        transcribe_piece=lambda *args: "",
+    )
+    server = build_server(jobs, _config(), fetch_youtube=broken_fetch)
+
+    with pytest.raises(UnexpectedToolError) as raised:
+        await server.call_tool(
+            "transcribe",
+            {"path": "https://www.youtube.com/watch?v=abcdefghijk", "wait_seconds": 1},
+        )
+
+    assert "internal detail" not in str(raised.value)
     jobs.close()
