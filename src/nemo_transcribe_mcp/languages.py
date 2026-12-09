@@ -36,7 +36,7 @@ _BY_KEY.update({"en": "English", "english": "English"})
 _CODE_BY_NAME = {name.lower(): code for code, name in _TRANSLATION.items()}
 _CODE_BY_NAME["en"] = "en"
 _CODE_BY_NAME["english"] = "en"
-_CODE_BY_NAME.update(_TRANSLATION)
+_CODE_BY_NAME.update({code: code for code in _TRANSLATION})
 _LOW_NAMES = {row["name"] for row in _ROWS if row["identify"] == "low"}
 _LOW_CONFIDENCE = {row["code"] for row in _ROWS if row["identify"] == "low"}
 _LOW_CONFIDENCE.update(code for code, name in _LOCALES.items() if name in _LOW_NAMES)
