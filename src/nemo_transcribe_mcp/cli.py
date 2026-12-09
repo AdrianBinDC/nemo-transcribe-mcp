@@ -435,12 +435,16 @@ def main() -> None:
         plan=plan,
         transcribe_piece=piece,
         prepare=prepare,
+        work_root=Path(config.work_root) if config.work_root else None,
     )
-    server = build_server(jobs, config)
-    if config.transport == "stdio":
-        server.run(transport="stdio")
-        return
-    _run_http(server, config)
+    try:
+        server = build_server(jobs, config)
+        if config.transport == "stdio":
+            server.run(transport="stdio")
+            return
+        _run_http(server, config)
+    finally:
+        jobs.close()
 
 
 def _run_http(server: MCPServer, config: Config) -> None:
