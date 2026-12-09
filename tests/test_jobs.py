@@ -656,3 +656,189 @@ def test_cancel_during_plan_marks_job_cancelled_and_preserves_chunks(tmp_path: P
 
     assert status["state"] == "cancelled"
     assert text == "kept chunk"
+
+
+def test_status_reports_chunks_total_and_total_chars(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    second_started = threading.Event()
+    release_second = threading.Event()
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        return [(0.0, 1.0), (1.0, 2.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        if start == 1.0:
+            second_started.set()
+            release_second.wait(2)
+            return "world"
+        return "hello"
+
+    jobs = Jobs(tmp_path / "jobs.db", plan=plan, transcribe_piece=piece)
+    started = jobs.transcribe(audio, _settings(), wait_seconds=0)
+    assert isinstance(started, dict)
+    assert second_started.wait(1)
+    mid = jobs.status(started["job_id"])
+    assert mid["progress"] == {"chunks_done": 1, "chunks_total": 2}
+    assert "total_chars" not in mid
+
+    release_second.set()
+    done = jobs.status(started["job_id"], wait_seconds=2)
+    jobs.close()
+
+    assert done["state"] == "done"
+    assert done["progress"] == {"chunks_done": 2, "chunks_total": 2}
+    assert done["total_chars"] == len("hello\nworld")
+
+
+def test_cached_hit_inlines_short_text_and_points_large_text_to_get_job_result(
+    tmp_path: Path,
+) -> None:
+    short_audio = tmp_path / "short.bin"
+    short_audio.write_bytes(b"s" * 64)
+    long_audio = tmp_path / "long.bin"
+    long_audio.write_bytes(b"l" * 64)
+    big_text = "x" * 9000
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda *_: [(0.0, 1.0)],
+        transcribe_piece=lambda path, *_: "en_us" if path.name == "short.bin" else big_text,
+    )
+    assert jobs.transcribe(short_audio, _settings(), wait_seconds=2) == "en_us"
+    short_cached = jobs.transcribe(short_audio, _settings(), wait_seconds=2)
+    assert isinstance(short_cached, dict)
+    assert short_cached["cached"] is True
+    assert short_cached["text"] == "en_us"
+    assert short_cached["total_chars"] == 5
+
+    assert jobs.transcribe(long_audio, _settings(), wait_seconds=2) == big_text
+    long_cached = jobs.transcribe(long_audio, _settings(), wait_seconds=2)
+    jobs.close()
+
+    assert isinstance(long_cached, dict)
+    assert long_cached["cached"] is True
+    assert "text" not in long_cached
+    assert long_cached["total_chars"] == 9000
+    assert "get_job_result" in str(long_cached["message_for_agent"])
+
+
+def test_result_page_returns_pagination_metadata_and_validates_bounds(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.db")
+    audio = _audio(tmp_path)
+    job = store.submit(audio, _settings())
+    store.finish(job.id, "abcdefghij")
+    store.close()
+    jobs = Jobs(tmp_path / "jobs.db", plan=lambda *_: [], transcribe_piece=lambda *_: "")
+
+    first = jobs.result_page(job.id, offset=0, limit=4)
+    assert first == {
+        "text": "abcd",
+        "offset": 0,
+        "returned": 4,
+        "total_chars": 10,
+        "has_more": True,
+        "next_offset": 4,
+    }
+    last = jobs.result_page(job.id, offset=8, limit=4)
+    assert last == {
+        "text": "ij",
+        "offset": 8,
+        "returned": 2,
+        "total_chars": 10,
+        "has_more": False,
+        "next_offset": None,
+    }
+    with pytest.raises(ValueError, match="offset"):
+        jobs.result_page(job.id, offset=-1, limit=4)
+    with pytest.raises(ValueError, match="limit"):
+        jobs.result_page(job.id, offset=0, limit=0)
+    jobs.close()
+
+
+def test_list_jobs_filters_in_sql_records_youtube_source_and_validates_args(
+    tmp_path: Path,
+) -> None:
+    a = tmp_path / "a.bin"
+    b = tmp_path / "b.bin"
+    c = tmp_path / "c.bin"
+    a.write_bytes(b"a" * 32)
+    b.write_bytes(b"b" * 32)
+    c.write_bytes(b"c" * 32)
+
+    store = JobStore(tmp_path / "jobs.db")
+    j1 = store.submit(a, _settings(), source_kind="file", source_ref=str(a))
+    store.finish(j1.id, "one")
+    j2 = store.submit(
+        b,
+        _settings(),
+        source_kind="youtube",
+        source_ref="https://www.youtube.com/watch?v=abcdefghijk",
+    )
+    store.fail(j2.id, "boom")
+    j3 = store.submit(c, _settings())
+    store.finish(j3.id, "three")
+
+    done_only = store.list_jobs(state="done", limit=1)
+    assert len(done_only) == 1
+    assert done_only[0]["job_id"] == j3.id
+    assert done_only[0]["source"] == {"kind": "file", "path": str(c)}
+
+    failed_only = store.list_jobs(state="failed", limit=10)
+    assert len(failed_only) == 1
+    assert failed_only[0]["job_id"] == j2.id
+    assert failed_only[0]["source"] == {
+        "kind": "youtube",
+        "url": "https://www.youtube.com/watch?v=abcdefghijk",
+    }
+
+    with pytest.raises(ValueError, match="limit"):
+        store.list_jobs(limit=0)
+    with pytest.raises(ValueError, match="state"):
+        store.list_jobs(state="bogus")
+    store.close()
+
+
+def test_legacy_db_migrates_chunks_total_and_source_columns(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY,
+            idem_key TEXT NOT NULL,
+            state TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            result_text TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE chunks (
+            job_id TEXT NOT NULL,
+            idx INTEGER NOT NULL,
+            start_s REAL NOT NULL,
+            end_s REAL NOT NULL,
+            text TEXT NOT NULL,
+            PRIMARY KEY (job_id, idx)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, idem_key, state, source_path, result_text) "
+        "VALUES ('j_old', 'k1', 'done', '/tmp/old.wav', 'legacy words')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = JobStore(db)
+    assert store.chunks_total("j_old") is None
+    listed = store.list_jobs()
+    assert listed == [
+        {"job_id": "j_old", "state": "done", "source": {"kind": "file", "path": "/tmp/old.wav"}}
+    ]
+    store.close()

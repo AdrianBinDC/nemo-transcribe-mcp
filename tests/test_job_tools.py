@@ -573,3 +573,79 @@ async def test_unexpected_crash_stays_an_unexpected_tool_error(tmp_path: Path) -
 
     assert "internal detail" not in str(raised.value)
     jobs.close()
+
+
+@pytest.mark.anyio
+async def test_get_job_result_appends_pagination_footer_when_truncated(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda *_: [(0.0, 1.0)],
+        transcribe_piece=lambda *_: "abcdefghij",
+    )
+    server = build_server(jobs, _config())
+    started = json.loads(
+        _text(await server.call_tool("transcribe", {"path": str(audio), "wait_seconds": 0}))
+    )
+    status = json.loads(
+        _text(
+            await server.call_tool(
+                "get_job_status", {"job_id": started["job_id"], "wait_seconds": 2}
+            )
+        )
+    )
+    assert status["progress"] == {"chunks_done": 1, "chunks_total": 1}
+    assert status["total_chars"] == 10
+
+    page1 = _text(
+        await server.call_tool(
+            "get_job_result", {"job_id": started["job_id"], "offset": 0, "limit": 4}
+        )
+    )
+    assert page1.startswith("abcd\n\n[showing chars 0..4 of 10;")
+    assert "offset=4, limit=4) for more]" in page1
+
+    page2 = _text(
+        await server.call_tool(
+            "get_job_result", {"job_id": started["job_id"], "offset": 4, "limit": 10}
+        )
+    )
+    assert page2 == "efghij"
+
+    with pytest.raises(ToolError, match="offset"):
+        await server.call_tool(
+            "get_job_result", {"job_id": started["job_id"], "offset": -1, "limit": 4}
+        )
+    jobs.close()
+
+
+@pytest.mark.anyio
+async def test_list_jobs_records_youtube_url_and_validates_filters(tmp_path: Path) -> None:
+    saved = _audio(tmp_path)
+    url = "https://www.youtube.com/watch?v=abcdefghijk"
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda *_: [(0.0, 1.0)],
+        transcribe_piece=lambda *_: "hello from yt",
+    )
+    server = build_server(jobs, _config(), fetch_youtube=lambda _: saved)
+
+    assert _text(await server.call_tool("transcribe", {"path": url, "wait_seconds": 2})) == (
+        "hello from yt"
+    )
+    listed = json.loads(_text(await server.call_tool("list_jobs", {"state": "done", "limit": 5})))
+    assert len(listed) == 1
+    assert listed[0]["source"] == {"kind": "youtube", "url": url}
+
+    cached = json.loads(
+        _text(await server.call_tool("transcribe", {"path": url, "wait_seconds": 2}))
+    )
+    assert cached["cached"] is True
+    assert cached["text"] == "hello from yt"
+    assert cached["total_chars"] == len("hello from yt")
+
+    with pytest.raises(ToolError, match="state"):
+        await server.call_tool("list_jobs", {"state": "unknown"})
+    with pytest.raises(ToolError, match="limit"):
+        await server.call_tool("list_jobs", {"limit": 0})
+    jobs.close()

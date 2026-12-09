@@ -25,6 +25,8 @@ class Chunk:
 
 
 _ACTIVE = ("queued", "running", "done")
+_JOB_STATES = {"queued", "running", "done", "cancelled", "failed"}
+_INLINE_CACHED_CHARS = 8000
 
 
 def _idem_key(path: Path, settings: dict[str, object]) -> str:
@@ -68,7 +70,10 @@ class JobStore:
                 source_path TEXT NOT NULL,
                 result_text TEXT,
                 cancel_requested INTEGER NOT NULL DEFAULT 0,
-                settings_json TEXT
+                settings_json TEXT,
+                chunks_total INTEGER,
+                source_kind TEXT NOT NULL DEFAULT 'file',
+                source_ref TEXT
             );
             CREATE TABLE IF NOT EXISTS chunks (
                 job_id TEXT NOT NULL,
@@ -81,13 +86,28 @@ class JobStore:
             """
         )
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "settings_json" not in columns:
-            self._conn.execute("ALTER TABLE jobs ADD COLUMN settings_json TEXT")
+        migrations = (
+            ("settings_json", "TEXT"),
+            ("chunks_total", "INTEGER"),
+            ("source_kind", "TEXT NOT NULL DEFAULT 'file'"),
+            ("source_ref", "TEXT"),
+        )
+        for col_name, col_type in migrations:
+            if col_name not in columns:
+                self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_type}")
         self._conn.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
         self._conn.commit()
 
-    def submit(self, audio: Path, settings: dict[str, object]) -> Job:
+    def submit(
+        self,
+        audio: Path,
+        settings: dict[str, object],
+        *,
+        source_kind: str = "file",
+        source_ref: str | None = None,
+    ) -> Job:
         key = _idem_key(audio, settings)
+        ref = source_ref if source_ref is not None else str(audio)
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, state FROM jobs WHERE idem_key = ? AND state IN (?, ?, ?)",
@@ -97,9 +117,16 @@ class JobStore:
                 return Job(row["id"], cached=row["state"] == "done", state=row["state"])
             job_id = "j_" + secrets.token_hex(16)
             self._conn.execute(
-                "INSERT INTO jobs (id, idem_key, state, source_path, settings_json) "
-                "VALUES (?, ?, 'queued', ?, ?)",
-                (job_id, key, str(audio), json.dumps(settings, sort_keys=True)),
+                "INSERT INTO jobs (id, idem_key, state, source_path, settings_json, source_kind, source_ref) "
+                "VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+                (
+                    job_id,
+                    key,
+                    str(audio),
+                    json.dumps(settings, sort_keys=True),
+                    source_kind,
+                    ref,
+                ),
             )
             self._conn.commit()
             self._done.setdefault(job_id, threading.Event())
@@ -121,6 +148,20 @@ class JobStore:
         with self._lock:
             self._conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job_id,))
             self._conn.commit()
+
+    def set_chunks_total(self, job_id: str, total: int) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE jobs SET chunks_total = ? WHERE id = ?", (total, job_id))
+            self._conn.commit()
+
+    def chunks_total(self, job_id: str) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT chunks_total FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError("missing")
+        return row["chunks_total"]
 
     def mark_cancelled(self, job_id: str, text: str) -> None:
         self._set_result(job_id, "cancelled", text)
@@ -190,19 +231,41 @@ class JobStore:
             return True
         return event.wait(seconds)
 
-    def list_jobs(self) -> list[dict[str, object]]:
+    def list_jobs(self, *, state: str = "", limit: int = 20) -> list[dict[str, object]]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if state and state not in _JOB_STATES:
+            raise ValueError("state must be queued, running, done, cancelled, or failed")
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, state, source_path FROM jobs ORDER BY rowid DESC"
-            ).fetchall()
-        return [
-            {
-                "job_id": row["id"],
-                "state": row["state"],
-                "source": {"kind": "file", "path": row["source_path"]},
-            }
-            for row in rows
-        ]
+            if state:
+                rows = self._conn.execute(
+                    "SELECT id, state, source_path, source_kind, source_ref "
+                    "FROM jobs WHERE state = ? ORDER BY rowid DESC LIMIT ?",
+                    (state, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, state, source_path, source_kind, source_ref "
+                    "FROM jobs ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        items: list[dict[str, object]] = []
+        for row in rows:
+            kind = row["source_kind"] or "file"
+            ref = row["source_ref"] or row["source_path"]
+            source = (
+                {"kind": "youtube", "url": ref}
+                if kind == "youtube"
+                else {"kind": "file", "path": ref}
+            )
+            items.append(
+                {
+                    "job_id": row["id"],
+                    "state": row["state"],
+                    "source": source,
+                }
+            )
+        return items
 
     def queued_jobs(self) -> list[tuple[str, Path, dict[str, object]]]:
         with self._lock:
@@ -295,6 +358,7 @@ def run_job(
     cancel_event = store.bind_cancel(job_id) if cancelled is None else cancelled
     try:
         store.mark_running(job_id)
+        store.set_chunks_total(job_id, len(pieces))
         for index, (start_s, end_s) in enumerate(pieces):
             if cancel_event.is_set():
                 text = _joined(store, job_id)
@@ -343,14 +407,37 @@ class Jobs:
         self._threads_lock = threading.Lock()
         self._slot = threading.Lock()
 
-    def transcribe(self, audio: Path, settings: dict[str, object], *, wait_seconds: float):
-        job = self._store.submit(audio, settings)
+    def transcribe(
+        self,
+        audio: Path,
+        settings: dict[str, object],
+        *,
+        wait_seconds: float,
+        source_kind: str = "file",
+        source_ref: str | None = None,
+    ):
+        job = self._store.submit(audio, settings, source_kind=source_kind, source_ref=source_ref)
         if job.cached:
+            text = self._store.result_text(job.id)
+            total_chars = len(text)
+            if total_chars <= _INLINE_CACHED_CHARS:
+                return {
+                    "job_id": job.id,
+                    "cached": True,
+                    "state": "done",
+                    "total_chars": total_chars,
+                    "text": text,
+                    "message_for_agent": "Already done (cached). The result is included in text.",
+                }
             return {
                 "job_id": job.id,
                 "cached": True,
                 "state": "done",
-                "message_for_agent": "This file is already transcribed.",
+                "total_chars": total_chars,
+                "message_for_agent": (
+                    f"Already done (cached, {total_chars} chars). "
+                    "Call get_job_result with this job_id to read it in pages."
+                ),
             }
         self._start(job.id, audio, settings)
         if wait_seconds and self._store.wait_until_settled(job.id, wait_seconds):
@@ -370,12 +457,20 @@ class Jobs:
         if wait_seconds:
             self._store.wait_until_settled(job_id, wait_seconds)
         loaded = self._store.get(job_id)
-        return {
+        text = self._store.result_text(job_id)
+        progress: dict[str, int | None] = {
+            "chunks_done": len(self._store.chunks(job_id)),
+            "chunks_total": self._store.chunks_total(job_id),
+        }
+        payload: dict[str, object] = {
             "job_id": loaded.id,
             "state": loaded.state,
-            "progress": {"chunks_done": len(self._store.chunks(job_id))},
-            "message_for_agent": _message(loaded.state, self._store.result_text(job_id)),
+            "progress": progress,
+            "message_for_agent": _message(loaded.state, text),
         }
+        if loaded.state in {"done", "cancelled"}:
+            payload["total_chars"] = len(text)
+        return payload
 
     def cancel(self, job_id: str) -> dict[str, object]:
         self._store.get(job_id)
@@ -397,8 +492,27 @@ class Jobs:
         end = None if limit is None else offset + limit
         return text[offset:end]
 
-    def list(self) -> list[dict[str, object]]:
-        return self._store.list_jobs()
+    def result_page(self, job_id: str, *, offset: int = 0, limit: int = 8000) -> dict[str, object]:
+        if offset < 0:
+            raise ValueError("offset must be 0 or more")
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        text = self._store.result_text(job_id)
+        total_chars = len(text)
+        chunk = text[offset : offset + limit]
+        next_offset = offset + len(chunk)
+        has_more = next_offset < total_chars
+        return {
+            "text": chunk,
+            "offset": offset,
+            "returned": len(chunk),
+            "total_chars": total_chars,
+            "has_more": has_more,
+            "next_offset": next_offset if has_more else None,
+        }
+
+    def list(self, *, state: str = "", limit: int = 20) -> list[dict[str, object]]:
+        return self._store.list_jobs(state=state, limit=limit)
 
     def resume_queued(self) -> int:
         queued = self._store.queued_jobs()
@@ -440,6 +554,7 @@ class Jobs:
                                 self._store.mark_cancelled(job_id, _joined(self._store, job_id))
                                 return
                         spans = _call_with_cancel(self._plan, (audio, settings, folder), cancelled)
+                        self._store.set_chunks_total(job_id, len(spans))
                         if cancelled.is_set():
                             self._store.mark_cancelled(job_id, _joined(self._store, job_id))
                             return
