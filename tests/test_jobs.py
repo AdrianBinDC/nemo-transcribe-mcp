@@ -1,10 +1,15 @@
+import gc
+import hashlib
+import json
+import sqlite3
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
 
-from nemo_transcribe_mcp.jobs import Jobs, JobStore, run_job
+from nemo_transcribe_mcp.jobs import Jobs, JobStore, _idem_key, run_job
 
 
 def _audio(tmp_path: Path) -> Path:
@@ -22,6 +27,7 @@ def test_a_second_request_reuses_the_job_that_is_already_running(tmp_path: Path)
     audio = _audio(tmp_path)
     first = store.submit(audio, _settings())
     second = store.submit(audio, _settings())
+    store.close()
 
     assert first.id.startswith("j_")
     assert second.id == first.id
@@ -35,6 +41,7 @@ def test_a_finished_job_comes_back_as_cached(tmp_path: Path) -> None:
     store.finish(job.id, "hello")
 
     again = store.submit(audio, _settings())
+    store.close()
 
     assert again.id == job.id
     assert again.cached is True
@@ -53,9 +60,11 @@ def test_reopening_the_database_queues_an_interrupted_job_and_keeps_its_piece(
 
     reopened = JobStore(db)
     loaded = reopened.get(job.id)
+    chunks = reopened.chunks(job.id)
+    reopened.close()
 
     assert loaded.state == "queued"
-    assert reopened.chunks(job.id)[0].text == "hello"
+    assert chunks[0].text == "hello"
 
 
 def test_resume_does_not_send_a_piece_that_was_already_stored(tmp_path: Path) -> None:
@@ -70,10 +79,12 @@ def test_resume_does_not_send_a_piece_that_was_already_stored(tmp_path: Path) ->
         return "there"
 
     text = run_job(store, job.id, [(0.0, 1.0), (1.0, 2.0)], piece, tmp_path)
+    state = store.get(job.id).state
+    store.close()
 
     assert seen == [1.0]
     assert text == "hello\nthere"
-    assert store.get(job.id).state == "done"
+    assert state == "done"
 
 
 def test_cancel_leaves_the_finished_piece_readable(tmp_path: Path) -> None:
@@ -89,10 +100,12 @@ def test_cancel_leaves_the_finished_piece_readable(tmp_path: Path) -> None:
         return "nope"
 
     text = run_job(store, job.id, [(0.0, 1.0), (1.0, 2.0)], piece, tmp_path)
+    state = store.get(job.id).state
+    store.close()
 
     assert seen == []
     assert text == "kept"
-    assert store.get(job.id).state == "cancelled"
+    assert state == "cancelled"
 
 
 def test_cancel_stops_the_piece_that_is_in_flight(tmp_path: Path) -> None:
@@ -114,9 +127,11 @@ def test_cancel_stops_the_piece_that_is_in_flight(tmp_path: Path) -> None:
     assert entered.wait(1)
     store.request_cancel(job.id)
     worker.join(2)
+    state = store.get(job.id).state
+    store.close()
 
     assert not worker.is_alive()
-    assert store.get(job.id).state == "cancelled"
+    assert state == "cancelled"
 
 
 def test_a_fast_transcription_returns_the_words(tmp_path: Path) -> None:
@@ -192,11 +207,12 @@ def test_status_waits_until_the_job_finishes(tmp_path: Path) -> None:
     started = jobs.transcribe(audio, _settings(), wait_seconds=0)
     assert isinstance(started, dict)
     status = jobs.status(started["job_id"], wait_seconds=2)
+    text = jobs.result(started["job_id"])
     jobs.close()
 
     assert status["state"] == "done"
     assert status["progress"]["chunks_done"] == 1
-    assert jobs.result(started["job_id"]) == "hello"
+    assert text == "hello"
 
 
 def test_result_can_return_a_slice(tmp_path: Path) -> None:
@@ -204,6 +220,7 @@ def test_result_can_return_a_slice(tmp_path: Path) -> None:
     audio = _audio(tmp_path)
     job = store.submit(audio, _settings())
     store.finish(job.id, "abcdefghij")
+    store.close()
     jobs = Jobs(tmp_path / "jobs.db", plan=lambda *_: [], transcribe_piece=lambda *_: "")
 
     assert jobs.result(job.id, offset=2, limit=3) == "cde"
@@ -289,11 +306,12 @@ def test_a_second_file_waits_until_the_first_finishes(tmp_path: Path) -> None:
 
     release.set()
     status = jobs.status(waiting["job_id"], wait_seconds=2)
+    text = jobs.result(waiting["job_id"])
     jobs.close()
 
     assert status["state"] == "done"
     assert seen == ["a.bin", "b.bin"]
-    assert jobs.result(waiting["job_id"]) == "b.bin"
+    assert text == "b.bin"
 
 
 def test_unknown_job_is_rejected(tmp_path: Path) -> None:
@@ -301,3 +319,189 @@ def test_unknown_job_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(KeyError, match="missing"):
         jobs.status("missing")
     jobs.close()
+
+
+def _legacy_idem_key(data: bytes, settings: dict[str, object]) -> str:
+    window = 1024 * 1024
+    first = data[:window]
+    last = data[-window:] if data else b""
+    source = hashlib.sha256(f"{len(data)}:".encode() + first + b":" + last).hexdigest()
+    body = json.dumps(
+        {"settings": settings, "source": source}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"small-audio-bytes",
+        b"a" * (1024 * 1024),
+        b"a" * (1024 * 1024) + b"tail-extra-123",
+        b"h" * (1024 * 1024) + b"m" * 4096 + b"t" * (1024 * 1024),
+    ],
+)
+def test_idem_key_matches_legacy_hash_without_read_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    audio = tmp_path / "sample.bin"
+    audio.write_bytes(payload)
+    expected = _legacy_idem_key(payload, _settings())
+
+    def forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("read_bytes must not be called")
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_read_bytes)
+
+    assert _idem_key(audio, _settings()) == expected
+
+
+def test_idem_key_streams_head_and_tail_of_large_sparse_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window = 1024 * 1024
+    total_size = 64 * 1024 * 1024
+    head = b"H" * 16 + b"\x00" * (window - 16)
+    tail = b"\x00" * (window - 16) + b"T" * 16
+    audio = tmp_path / "huge.wav"
+    with audio.open("wb") as handle:
+        handle.write(b"H" * 16)
+        handle.seek(total_size - 16)
+        handle.write(b"T" * 16)
+
+    def forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("read_bytes must not be called")
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_read_bytes)
+
+    source = hashlib.sha256(f"{total_size}:".encode() + head + b":" + tail).hexdigest()
+    body = json.dumps(
+        {"settings": _settings(), "source": source}, sort_keys=True, separators=(",", ":")
+    )
+    expected = hashlib.sha256(body.encode()).hexdigest()
+
+    assert _idem_key(audio, _settings()) == expected
+
+
+def test_job_temp_dir_is_cleaned_up_under_work_root_on_success(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    work_root = tmp_path / "work"
+    seen_folders: list[Path] = []
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        seen_folders.append(work)
+        (work / "norm.wav").write_bytes(b"wav")
+        return [(0.0, 1.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        (work / "span-0.wav").write_bytes(b"span")
+        return "done"
+
+    jobs = Jobs(
+        work_root / "jobs.db",
+        plan=plan,
+        transcribe_piece=piece,
+        work_root=work_root,
+    )
+    result = jobs.transcribe(audio, _settings(), wait_seconds=2)
+    jobs.close()
+
+    assert result == "done"
+    assert len(seen_folders) == 1
+    assert seen_folders[0].parent == work_root / "tmp"
+    assert not seen_folders[0].exists()
+
+
+def test_job_temp_dir_is_cleaned_up_on_failure(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    work_root = tmp_path / "work"
+    seen_folders: list[Path] = []
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        seen_folders.append(work)
+        (work / "norm.wav").write_bytes(b"wav")
+        raise RuntimeError("boom")
+
+    jobs = Jobs(
+        work_root / "jobs.db",
+        plan=plan,
+        transcribe_piece=lambda *_: "nope",
+        work_root=work_root,
+    )
+    outcome = jobs.transcribe(audio, _settings(), wait_seconds=2)
+    jobs.close()
+
+    assert isinstance(outcome, dict)
+    assert outcome["state"] == "failed"
+    assert len(seen_folders) == 1
+    assert not seen_folders[0].exists()
+
+
+def test_job_temp_dir_is_cleaned_up_on_cancellation(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    work_root = tmp_path / "work"
+    entered = threading.Event()
+    seen_folders: list[Path] = []
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        seen_folders.append(work)
+        (work / "norm.wav").write_bytes(b"wav")
+        return [(0.0, 1.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        (work / "span-0.wav").write_bytes(b"span")
+        entered.set()
+        if cancelled.wait(2):
+            raise RuntimeError("aborted")
+        return "nope"
+
+    jobs = Jobs(
+        work_root / "jobs.db",
+        plan=plan,
+        transcribe_piece=piece,
+        work_root=work_root,
+    )
+    started = jobs.transcribe(audio, _settings(), wait_seconds=0)
+    assert isinstance(started, dict)
+    assert entered.wait(1)
+    jobs.cancel(started["job_id"])
+    status = jobs.status(started["job_id"], wait_seconds=2)
+    jobs.close()
+
+    assert status["state"] == "cancelled"
+    assert len(seen_folders) == 1
+    assert not seen_folders[0].exists()
+
+
+def test_jobs_close_closes_sqlite_connection_idempotently(tmp_path: Path) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        jobs = Jobs(
+            tmp_path / "jobs.db",
+            plan=lambda *_: [],
+            transcribe_piece=lambda *_: "",
+        )
+        jobs.close()
+        jobs.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            jobs.list()
+        del jobs
+        gc.collect()
+
+    unclosed = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert unclosed == []

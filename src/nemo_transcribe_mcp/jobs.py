@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -26,11 +27,21 @@ _ACTIVE = ("queued", "running", "done")
 
 
 def _idem_key(path: Path, settings: dict[str, object]) -> str:
-    data = path.read_bytes()
     window = 1024 * 1024
-    first = data[:window]
-    last = data[-window:] if data else b""
-    source = hashlib.sha256(f"{len(data)}:".encode() + first + b":" + last).hexdigest()
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        first = handle.read(window)
+        if size <= window:
+            last = first
+        else:
+            handle.seek(size - window)
+            last = handle.read(window)
+    digest = hashlib.sha256()
+    digest.update(f"{size}:".encode())
+    digest.update(first)
+    digest.update(b":")
+    digest.update(last)
+    source = digest.hexdigest()
     body = json.dumps(
         {"settings": settings, "source": source}, sort_keys=True, separators=(",", ":")
     )
@@ -41,6 +52,7 @@ class JobStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._closed = False
         self._events: dict[str, threading.Event] = {}
         self._done: dict[str, threading.Event] = {}
         self._conn = sqlite3.connect(path, check_same_thread=False)
@@ -188,7 +200,9 @@ class JobStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
 
     def _set_result(self, job_id: str, state: str, text: str) -> None:
         with self._lock:
@@ -263,11 +277,20 @@ def run_job(
 
 
 class Jobs:
-    def __init__(self, path: Path, *, plan, transcribe_piece, prepare=None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        plan,
+        transcribe_piece,
+        prepare=None,
+        work_root: Path | None = None,
+    ) -> None:
         self._store = JobStore(path)
         self._plan = plan
         self._transcribe_piece = transcribe_piece
         self._prepare = prepare
+        self._work_root = work_root
         self._threads: dict[str, threading.Thread] = {}
         self._threads_lock = threading.Lock()
         self._slot = threading.Lock()
@@ -334,6 +357,7 @@ class Jobs:
             threads = list(self._threads.values())
         for thread in threads:
             thread.join(timeout=5)
+        self._store.close()
 
     def _start(self, job_id: str, audio: Path, settings: dict[str, object]) -> None:
         with self._threads_lock:
@@ -345,7 +369,11 @@ class Jobs:
                 with self._slot:
                     if self._store.get(job_id).state in {"cancelled", "done", "failed"}:
                         return
-                    folder = Path(tempfile.mkdtemp(prefix="nemo-job-"))
+                    temp_base: Path | None = None
+                    if self._work_root is not None:
+                        temp_base = self._work_root / "tmp"
+                        temp_base.mkdir(parents=True, exist_ok=True)
+                    folder = Path(tempfile.mkdtemp(prefix="nemo-job-", dir=temp_base))
                     try:
                         if self._prepare is not None:
                             self._prepare(audio, settings, folder)
@@ -365,6 +393,8 @@ class Jobs:
                     except Exception as exc:
                         if self._store.get(job_id).state not in {"done", "cancelled", "failed"}:
                             self._store.fail(job_id, str(exc))
+                    finally:
+                        shutil.rmtree(folder, ignore_errors=True)
 
             thread = threading.Thread(target=work, daemon=True)
             self._threads[job_id] = thread
