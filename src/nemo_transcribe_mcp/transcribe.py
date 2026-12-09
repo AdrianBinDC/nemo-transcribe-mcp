@@ -18,7 +18,7 @@ from nemo_transcribe_mcp.plan import (
     stitch_transcripts,
 )
 from nemo_transcribe_mcp.prompts import prompt_for
-from nemo_transcribe_mcp.tokens import output_token_cap
+from nemo_transcribe_mcp.tokens import QA_MAX_TOKENS, output_token_cap
 
 HARD_MAX_S = 3300
 SPLIT_OVERLAP_S = 10.0
@@ -99,7 +99,7 @@ def _post_transcript(
             "messages": messages,
             "temperature": 0.6,
             "top_p": 0.95,
-            "max_tokens": 20480,
+            "max_tokens": QA_MAX_TOKENS,
             "seed": 0,
             "top_k": -1,
             "thinking_token_budget": 17408,

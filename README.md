@@ -29,7 +29,7 @@ Nemotron 3.5 Transcribe is a language model with speech and speaker encoders att
 | Long audio | About 1 hour per request | Splits at pauses into ≤55 min pieces, then joins them |
 | Translation | English must be one side | Checks the pair; detects the source language if not given |
 | Language ID | Fixed label set | Samples 10 s of speech, skipping leading silence |
-| Audio Q&A | Reasoning mode, 16,384-token budget | Uses the card's reasoning settings; rejects spans over ~22 min |
+| Audio Q&A | Reasoning mode, 20,480-token completion cap (16,384 thinking) | Uses the card's reasoning settings; rejects spans over ~59 min |
 
 ## Architecture
 

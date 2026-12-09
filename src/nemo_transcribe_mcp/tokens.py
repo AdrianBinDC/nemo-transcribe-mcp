@@ -3,9 +3,13 @@ import math
 CONTEXT_TOKENS = 65536
 TOKEN_PAD = 512
 AUDIO_TOKENS_PER_SECOND = 12.5
-# The model thinks with 16,384 tokens. Audio costs 12.5 tokens per second,
-# so a question can cover 16384 / 12.5 = 1,311 seconds, about 22 minutes.
-REASONING_BUDGET_TOKENS = 16384
+# Model-card reasoning preset for Audio Q&A: max_tokens=20480 covers the
+# 16,384-token reasoning_budget plus 1,024-token finish allowance
+# (thinking_token_budget=17408) and the final answer. Remaining input context
+# for audio is 65536 - 20480 - 512 = 44,544 tokens (44544 / 12.5 = 3,563.52 s,
+# about 59.3 minutes, which is also within the model's 1-hour audio limit).
+QA_MAX_TOKENS = 20480
+QA_AUDIO_BUDGET_TOKENS = CONTEXT_TOKENS - QA_MAX_TOKENS - TOKEN_PAD
 
 
 def audio_token_count(duration_s: float) -> int:
@@ -27,7 +31,7 @@ def question_span(
             raise ValueError("end must be after start")
         if end > duration_s:
             raise ValueError("end is past the end of the file")
-    if audio_token_count(end - start) > REASONING_BUDGET_TOKENS:
+    if audio_token_count(end - start) > QA_AUDIO_BUDGET_TOKENS:
         raise ValueError(
             "This recording is too long to answer in one pass. Pass start and end for the part you want."
         )
