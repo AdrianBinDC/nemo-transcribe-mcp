@@ -33,6 +33,7 @@ class Config:
     mcp_auth_token: str = ""
     work_root: str = ""
     audio_root: str = ""
+    max_concurrency: int = 1
 
 
 def default_config_path() -> Path:
@@ -62,6 +63,37 @@ def _warn_docker_localhost(base_url: str) -> None:
             "Use host.docker.internal, a compose service name, or a LAN IP.",
             file=sys.stderr,
         )
+
+
+def _parse_max_concurrency(
+    env: Mapping[str, str],
+    saved: Mapping[str, object],
+) -> int:
+    raw_env = env.get("NEMOTRON_MAX_CONCURRENCY", "").strip()
+    if raw_env:
+        candidate: object = raw_env
+    elif "max_concurrency" in saved:
+        from_file = saved["max_concurrency"]
+        if isinstance(from_file, str) and not from_file.strip():
+            return 1
+        candidate = from_file
+    else:
+        return 1
+
+    if isinstance(candidate, bool):
+        raise ValueError("NEMOTRON_MAX_CONCURRENCY must be an integer of 1 or more.")
+    if isinstance(candidate, int):
+        value = candidate
+    elif isinstance(candidate, str):
+        try:
+            value = int(candidate.strip())
+        except ValueError:
+            raise ValueError("NEMOTRON_MAX_CONCURRENCY must be an integer of 1 or more.") from None
+    else:
+        raise ValueError("NEMOTRON_MAX_CONCURRENCY must be an integer of 1 or more.")
+    if value < 1:
+        raise ValueError("NEMOTRON_MAX_CONCURRENCY must be an integer of 1 or more.")
+    return value
 
 
 def load_config(
@@ -129,6 +161,7 @@ def load_config(
         raise ValueError("MCP_AUTH_TOKEN is required when MCP_TRANSPORT=http.")
     work_root = pick("WORK_ROOT", "work_root", "")
     audio_root = pick("AUDIO_ROOT", "audio_root", "")
+    max_concurrency = _parse_max_concurrency(env, saved)
 
     return Config(
         base_url=base_url,
@@ -144,4 +177,5 @@ def load_config(
         mcp_auth_token=mcp_auth_token,
         work_root=work_root,
         audio_root=audio_root,
+        max_concurrency=max_concurrency,
     )

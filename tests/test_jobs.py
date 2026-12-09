@@ -842,3 +842,307 @@ def test_legacy_db_migrates_chunks_total_and_source_columns(tmp_path: Path) -> N
         {"job_id": "j_old", "state": "done", "source": {"kind": "file", "path": "/tmp/old.wav"}}
     ]
     store.close()
+
+
+def test_parallel_chunks_stitch_in_chronological_order_with_speakers(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.db")
+    audio = _audio(tmp_path)
+    job = store.submit(audio, _settings())
+    second_done = threading.Event()
+    completion_order: list[float] = []
+
+    def piece(start: float, end: float, cancelled: threading.Event, work: Path) -> str:
+        if start == 0.0:
+            # Wait so chunk 1 completes and saves before chunk 0.
+            assert second_done.wait(2)
+            completion_order.append(start)
+            return "<spk:0> opening words <spk:1> shared overlap phrase"
+        completion_order.append(start)
+        second_done.set()
+        return "<spk:4> shared overlap phrase continues <spk:5> closing words"
+
+    text = run_job(
+        store,
+        job.id,
+        [(0.0, 20.0), (10.0, 40.0)],
+        piece,
+        tmp_path,
+        max_concurrency=2,
+    )
+    state = store.get(job.id).state
+    store.close()
+
+    assert state == "done"
+    assert completion_order == [10.0, 0.0]
+    assert text == (
+        "<spk:0> opening words <spk:1> shared overlap phrase continues <spk:2> closing words"
+    )
+
+
+def test_resume_skips_non_contiguous_saved_chunk_indices(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.db")
+    audio = _audio(tmp_path)
+    job = store.submit(audio, _settings())
+    # Chunk 1 finished before an interruption; chunks 0 and 2 did not.
+    store.save_chunk(job.id, 1, 1.0, 2.0, "middle")
+    assert store.completed_chunk_indices(job.id) == {1}
+
+    seen: list[float] = []
+    seen_lock = threading.Lock()
+
+    def piece(start: float, end: float, cancelled: threading.Event, work: Path) -> str:
+        with seen_lock:
+            seen.append(start)
+        return "first" if start == 0.0 else "last"
+
+    text = run_job(
+        store,
+        job.id,
+        [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)],
+        piece,
+        tmp_path,
+        max_concurrency=2,
+    )
+    state = store.get(job.id).state
+    store.close()
+
+    assert sorted(seen) == [0.0, 2.0]
+    assert text == "first\nmiddle\nlast"
+    assert state == "done"
+
+
+def test_max_concurrency_caps_parallel_chunks_within_a_job(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.db")
+    audio = _audio(tmp_path)
+    job = store.submit(audio, _settings())
+
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+    two_running = threading.Event()
+
+    def piece(start: float, end: float, cancelled: threading.Event, work: Path) -> str:
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                two_running.set()
+        two_running.wait(0.2)
+        time.sleep(0.03)
+        with guard:
+            active -= 1
+        return f"chunk-{int(start)}"
+
+    spans = [(float(i), float(i + 1)) for i in range(6)]
+    text = run_job(store, job.id, spans, piece, tmp_path, max_concurrency=2)
+    store.close()
+
+    assert peak == 2
+    assert text == "\n".join(f"chunk-{i}" for i in range(6))
+
+
+def test_max_concurrency_caps_requests_across_multiple_jobs_and_prepare(tmp_path: Path) -> None:
+    files = []
+    for idx in range(3):
+        path = tmp_path / f"clip{idx}.bin"
+        path.write_bytes(bytes([idx + 1]) * 64)
+        files.append(path)
+
+    active = 0
+    peak = 0
+    prepare_calls = 0
+    piece_calls = 0
+    guard = threading.Lock()
+    saw_two = threading.Event()
+
+    def track(duration: float = 0.04) -> None:
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                saw_two.set()
+        saw_two.wait(0.3)
+        time.sleep(duration)
+        with guard:
+            active -= 1
+
+    def prepare(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> None:
+        nonlocal prepare_calls
+        with guard:
+            prepare_calls += 1
+        track()
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        return [(0.0, 1.0), (1.0, 2.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        nonlocal piece_calls
+        with guard:
+            piece_calls += 1
+        track()
+        return f"{path.stem}-{int(start)}"
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=plan,
+        transcribe_piece=piece,
+        prepare=prepare,
+        max_concurrency=2,
+    )
+    started = [jobs.transcribe(path, _settings(), wait_seconds=0) for path in files]
+    job_ids = [item["job_id"] for item in started if isinstance(item, dict)]
+    assert len(job_ids) == 3
+
+    statuses = [jobs.status(job_id, wait_seconds=5) for job_id in job_ids]
+    results = [jobs.result(job_id) for job_id in job_ids]
+    jobs.close()
+
+    assert all(status["state"] == "done" for status in statuses)
+    assert peak == 2
+    assert prepare_calls == 3
+    assert piece_calls == 6
+    assert results == [
+        "clip0-0\nclip0-1",
+        "clip1-0\nclip1-1",
+        "clip2-0\nclip2-1",
+    ]
+
+
+def test_cancel_mid_batch_aborts_siblings_and_preserves_saved_chunks(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    chunk0_done = threading.Event()
+    chunk1_entered = threading.Event()
+    chunk1_aborted = threading.Event()
+    started_chunks: list[float] = []
+    guard = threading.Lock()
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        return [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        with guard:
+            started_chunks.append(start)
+        if start == 0.0:
+            return "saved zero"
+        if start == 1.0:
+            chunk1_entered.set()
+            if cancelled.wait(3):
+                chunk1_aborted.set()
+                raise RuntimeError("aborted")
+            return "should not finish"
+        if start == 2.0:
+            # Chunk 0 finished so worker picked up chunk 2.
+            chunk0_done.set()
+            if cancelled.wait(3):
+                raise RuntimeError("aborted")
+            return "should not finish"
+        return "never"
+
+    jobs = Jobs(tmp_path / "jobs.db", plan=plan, transcribe_piece=piece, max_concurrency=2)
+    started = jobs.transcribe(audio, _settings(), wait_seconds=0)
+    assert isinstance(started, dict)
+    assert chunk0_done.wait(2)
+    assert chunk1_entered.wait(2)
+
+    jobs.cancel(started["job_id"])
+    status = jobs.status(started["job_id"], wait_seconds=3)
+    text = jobs.result(started["job_id"])
+    jobs.close()
+
+    assert status["state"] == "cancelled"
+    assert chunk1_aborted.is_set()
+    assert 3.0 not in started_chunks
+    assert text == "saved zero"
+
+
+def test_chunk_failure_aborts_siblings_and_preserves_completed_chunks(tmp_path: Path) -> None:
+    db = tmp_path / "jobs.db"
+    audio = _audio(tmp_path)
+    chunk0_saved = threading.Event()
+    sibling_entered = threading.Event()
+    sibling_aborted = threading.Event()
+    started_chunks: list[float] = []
+    guard = threading.Lock()
+
+    def plan(path: Path, settings: dict[str, object], work: Path) -> list[tuple[float, float]]:
+        return [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0)]
+
+    def piece(
+        path: Path,
+        settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        with guard:
+            started_chunks.append(start)
+        if start == 0.0:
+            return "kept zero"
+        if start == 1.0:
+            sibling_entered.set()
+            if cancelled.wait(3):
+                sibling_aborted.set()
+                raise RuntimeError("aborted")
+            return "too late"
+        if start == 2.0:
+            # Chunk 0 has completed and been saved before worker started chunk 2.
+            chunk0_saved.set()
+            assert sibling_entered.wait(2)
+            raise RuntimeError("upstream 500")
+        return "never"
+
+    jobs = Jobs(db, plan=plan, transcribe_piece=piece, max_concurrency=2)
+    started = jobs.transcribe(audio, _settings(), wait_seconds=0)
+    assert isinstance(started, dict)
+    status = jobs.status(started["job_id"], wait_seconds=3)
+    error_text = jobs.result(started["job_id"])
+    jobs.close()
+
+    assert status["state"] == "failed"
+    assert "upstream 500" in error_text
+    assert chunk0_saved.is_set()
+    assert sibling_aborted.is_set()
+    assert 3.0 not in started_chunks
+
+    store = JobStore(db)
+    assert store.completed_chunk_indices(started["job_id"]) == {0}
+    assert [chunk.text for chunk in store.chunks(started["job_id"])] == ["kept zero"]
+    store.close()
+
+
+def test_jobs_and_run_job_reject_non_positive_max_concurrency(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="max_concurrency"):
+        Jobs(
+            tmp_path / "jobs.db",
+            plan=lambda *_: [],
+            transcribe_piece=lambda *_: "",
+            max_concurrency=0,
+        )
+
+    store = JobStore(tmp_path / "jobs2.db")
+    job = store.submit(_audio(tmp_path), _settings())
+    with pytest.raises(ValueError, match="max_concurrency"):
+        run_job(store, job.id, [], lambda *_: "", tmp_path, max_concurrency=0)
+    store.close()

@@ -716,3 +716,132 @@ def test_cancel_aborts_retry_wait_immediately(tmp_path: Path) -> None:
 
     assert time.monotonic() - started < 1.0
     assert calls == 1
+
+
+def test_concurrent_transcribe_prepared_span_normalizes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_transcribe_mcp import transcribe as transcribe_mod
+
+    source = tmp_path / "two_seconds.wav"
+    with wave.open(str(source), "w") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 16000 * 2)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    real_normalize = transcribe_mod.normalize_to_pcm
+    normalize_calls = 0
+    normalize_guard = threading.Lock()
+
+    def counted_normalize(src: Path, dest: Path, **kwargs: object) -> None:
+        nonlocal normalize_calls
+        with normalize_guard:
+            normalize_calls += 1
+        time.sleep(0.05)
+        real_normalize(src, dest, **kwargs)
+
+    monkeypatch.setattr(transcribe_mod, "normalize_to_pcm", counted_normalize)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    import concurrent.futures
+
+    def run_span(start_s: float, end_s: float) -> str:
+        return transcribe_prepared_span(
+            source,
+            work,
+            start_s,
+            end_s,
+            config=SPARK,
+            cancelled=threading.Event(),
+            transport=httpx.MockTransport(handler),
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run_span, 0.0, 1.0), executor.submit(run_span, 1.0, 2.0)]
+        results = [future.result() for future in futures]
+
+    assert results == ["ok", "ok"]
+    assert normalize_calls == 1
+    assert transcribe_mod._NORM_LOCKS == {}
+
+
+def test_transcribe_file_parallel_chunks_preserve_order(tmp_path: Path) -> None:
+    source = tmp_path / "show.wav"
+    _gap_wav(source)
+    second_done = threading.Event()
+    guard = threading.Lock()
+    active = 0
+    peak = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        body = json.loads(request.content)
+        encoded = body["messages"][0]["content"][1]["audio_url"]["url"].removeprefix(
+            "data:audio/wav;base64,"
+        )
+        with wave.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+            duration_s = sent.getnframes() / sent.getframerate()
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        try:
+            # First piece is ~4.5s, second piece is ~3.5s. Hold the first so the second returns first.
+            if duration_s > 4.0:
+                second_done.wait(2)
+                text = "first piece"
+            else:
+                text = "second piece"
+                second_done.set()
+        finally:
+            with guard:
+                active -= 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": text},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    text = transcribe_file(
+        source,
+        config=SPARK,
+        transport=httpx.MockTransport(handler),
+        hard_max_s=5,
+        max_concurrency=2,
+    )
+
+    assert peak == 2
+    assert text == "first piece\nsecond piece"
+
+
+def test_transcribe_file_rejects_non_positive_max_concurrency(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+    with pytest.raises(ValueError, match="max_concurrency"):
+        transcribe_file(
+            source,
+            config=SPARK,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+            max_concurrency=0,
+        )

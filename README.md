@@ -116,7 +116,6 @@ See the [full tool reference](docs/tools.md) for inputs, defaults, styles, and t
 - No word timestamps yet, so no SRT/VTT output.
 - Not yet exposed: vocabulary hints, nearest-speaker-only transcription, and PII tagging.
 - Audio Q&A was only evaluated in English and accepts spans up to about 59 minutes.
-- One job runs at a time.
 
 ## Development
 

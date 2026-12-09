@@ -59,6 +59,8 @@ If `finish_reason` is `length`, the transcript was cut off. The server treats th
 
 Long work runs in the background. Each long-running tool waits up to `wait_seconds` (default 25), then returns a job id and a note telling the agent what to do next. Jobs are stored in SQLite. Repeat requests return cached results, an interrupted job resumes from completed pieces when requested again, and results can be read in pages.
 
+Set `NEMOTRON_MAX_CONCURRENCY` (default `1`) to match or stay below the vLLM server's `--max-num-seqs` (for example, `2`–`4`) to dispatch multiple chunks and jobs in parallel. A shared semaphore caps total simultaneous vLLM requests across all running chunks, jobs, and translation language-ID `prepare` calls. Chunks are persisted in SQLite as each completes—even out of order—so interrupted jobs skip only already-saved chunk indices, and the final transcript is always stitched and speaker-matched in chronological chunk order.
+
 ## Transports and operations
 
 - **stdio** for local MCP clients.

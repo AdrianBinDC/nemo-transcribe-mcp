@@ -24,6 +24,8 @@ services:
     ports:
       # host port : container port (defaults 8083:8080 on this Spark)
       - "127.0.0.1:${MCP_HOST_PORT:-8083}:${MCP_PORT:-8080}"
+    # 2g handles NEMOTRON_MAX_CONCURRENCY up to 4 (~1.0-1.2 GB peak);
+    # increase mem_limit if setting NEMOTRON_MAX_CONCURRENCY above 4.
     mem_limit: 2g
     healthcheck:
       # Runs inside the container (no auth on /healthz)

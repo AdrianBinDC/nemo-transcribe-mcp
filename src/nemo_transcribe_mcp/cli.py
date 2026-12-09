@@ -118,7 +118,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "identify_language names the spoken language from a short stretch of speech. "
             "list_languages shows each language and how strong the support is. "
             "ask_about_audio answers one question about English speech. "
-            "A long recording is cut at a pause and sent one piece at a time. "
+            "A long recording is cut at a pause and sent in pieces. "
             "If the call is still running, it returns a job id. "
             "Call get_job_status, then get_job_result. Do not poll in a loop. "
             "This server writes a transcript. For SRT or VTT, use another model."
@@ -175,7 +175,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "style technical keeps emails, URLs, file paths, commands, and IDs exactly. "
             "Do not pass speakers with style technical. "
             "style raw_dictation drops punctuation and writes numbers as spoken words. "
-            "A long file is cut at a pause and sent one piece at a time. "
+            "A long file is cut at a pause and sent in pieces. "
             "Pass speakers from 2 to 8 to repeat 10 seconds at each join. "
             "Speaker numbers are matched across those joins. "
             "Waits wait_seconds (default 25). If it is still running, returns a job id. "
@@ -215,7 +215,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "If source_language is empty, the language heard in the file overrides NEMOTRON_SOURCE_LANGUAGE. "
             "Leave target_language empty to use NEMOTRON_TARGET_LANGUAGE. "
             "One of the two languages must be English. "
-            "A long file is cut at a pause and sent one piece at a time. "
+            "A long file is cut at a pause and sent in pieces. "
             "Waits wait_seconds (default 25). If it is still running, returns a job id. "
             "Tell the user, then call get_job_status. Do not poll in a loop."
         ),
@@ -444,7 +444,11 @@ def main() -> None:
         fmt=config.log_format,
         secrets=[config.api_key, config.mcp_auth_token],
     )
-    log.info("server_started", host=urlparse(config.base_url).hostname or "")
+    log.info(
+        "server_started",
+        host=urlparse(config.base_url).hostname or "",
+        max_concurrency=config.max_concurrency,
+    )
 
     def prepare(
         path: Path,
@@ -519,6 +523,7 @@ def main() -> None:
         transcribe_piece=piece,
         prepare=prepare,
         work_root=Path(config.work_root) if config.work_root else None,
+        max_concurrency=config.max_concurrency,
     )
     try:
         resumed = jobs.resume_queued()

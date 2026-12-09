@@ -1,3 +1,5 @@
+import concurrent.futures
+import contextlib
 import hashlib
 import inspect
 import json
@@ -6,6 +8,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -189,6 +192,14 @@ class JobStore:
             ).fetchall()
         return [Chunk(row["text"]) for row in rows]
 
+    def completed_chunk_indices(self, job_id: str) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT idx FROM chunks WHERE job_id = ?",
+                (job_id,),
+            ).fetchall()
+        return {int(row["idx"]) for row in rows}
+
     def result_text(self, job_id: str) -> str:
         with self._lock:
             row = self._conn.execute(
@@ -306,7 +317,7 @@ class JobStore:
 def _message(state: str, detail: str) -> str:
     if state == "queued":
         return (
-            "Waiting for the current file to finish. Tell the user it is waiting. "
+            "Waiting for an open slot. Tell the user it is waiting. "
             "Call get_job_status with this job_id later; do not poll in a loop."
         )
     if state == "done":
@@ -345,6 +356,25 @@ def _call_with_cancel(fn, args: tuple[object, ...], cancelled: threading.Event):
     return fn(*args)
 
 
+@contextlib.contextmanager
+def _acquire_slot(
+    semaphore: threading.Semaphore | None,
+    abort_event: threading.Event,
+) -> Iterator[None]:
+    if semaphore is None:
+        yield
+        return
+    while not semaphore.acquire(timeout=0.05):
+        if abort_event.is_set():
+            raise RuntimeError("aborted")
+    try:
+        if abort_event.is_set():
+            raise RuntimeError("aborted")
+        yield
+    finally:
+        semaphore.release()
+
+
 def run_job(
     store: JobStore,
     job_id: str,
@@ -353,33 +383,107 @@ def run_job(
     work: Path,
     *,
     cancelled: threading.Event | None = None,
+    max_concurrency: int = 1,
+    request_semaphore: threading.Semaphore | None = None,
 ) -> str:
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be at least 1")
     bound = cancelled is None
     cancel_event = store.bind_cancel(job_id) if cancelled is None else cancelled
     try:
         store.mark_running(job_id)
         store.set_chunks_total(job_id, len(pieces))
-        for index, (start_s, end_s) in enumerate(pieces):
-            if cancel_event.is_set():
-                text = _joined(store, job_id)
-                store.mark_cancelled(job_id, text)
-                return text
-            already = store.chunks(job_id)
-            if index < len(already):
-                continue
-            try:
-                text = piece(start_s, end_s, cancel_event, work)
-            except Exception:
+        if cancel_event.is_set():
+            text = _joined(store, job_id)
+            store.mark_cancelled(job_id, text)
+            return text
+        completed = store.completed_chunk_indices(job_id)
+        pending = [
+            (index, start_s, end_s)
+            for index, (start_s, end_s) in enumerate(pieces)
+            if index not in completed
+        ]
+        if max_concurrency == 1 or len(pending) <= 1:
+            for index, start_s, end_s in pending:
+                if cancel_event.is_set():
+                    text = _joined(store, job_id)
+                    store.mark_cancelled(job_id, text)
+                    return text
+                try:
+                    with _acquire_slot(request_semaphore, cancel_event):
+                        text = piece(start_s, end_s, cancel_event, work)
+                except Exception:
+                    if cancel_event.is_set():
+                        kept = _joined(store, job_id)
+                        store.mark_cancelled(job_id, kept)
+                        return kept
+                    raise
                 if cancel_event.is_set():
                     kept = _joined(store, job_id)
                     store.mark_cancelled(job_id, kept)
                     return kept
-                raise
+                store.save_chunk(job_id, index, start_s, end_s, text)
+        else:
+            abort_event = threading.Event()
+            relay_done = threading.Event()
+            error_lock = threading.Lock()
+            first_error: Exception | None = None
+
+            def relay_cancel() -> None:
+                while not relay_done.is_set() and not abort_event.is_set():
+                    if cancel_event.wait(0.02):
+                        abort_event.set()
+                        return
+
+            relay_thread = threading.Thread(target=relay_cancel, daemon=True)
+            relay_thread.start()
+
+            def run_one(index: int, start_s: float, end_s: float) -> None:
+                nonlocal first_error
+                if abort_event.is_set() or cancel_event.is_set():
+                    return
+                try:
+                    with _acquire_slot(request_semaphore, abort_event):
+                        if abort_event.is_set() or cancel_event.is_set():
+                            return
+                        text = piece(start_s, end_s, abort_event, work)
+                    if cancel_event.is_set():
+                        return
+                    store.save_chunk(job_id, index, start_s, end_s, text)
+                except Exception as exc:
+                    if cancel_event.is_set():
+                        abort_event.set()
+                        return
+                    with error_lock:
+                        if first_error is None:
+                            first_error = exc
+                    abort_event.set()
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(max_concurrency, len(pending))
+                ) as executor:
+                    futures = [
+                        executor.submit(run_one, index, start_s, end_s)
+                        for index, start_s, end_s in pending
+                    ]
+                    for future in concurrent.futures.as_completed(futures):
+                        if abort_event.is_set():
+                            for pending_future in futures:
+                                pending_future.cancel()
+                        with contextlib.suppress(concurrent.futures.CancelledError):
+                            future.result()
+            finally:
+                relay_done.set()
+                relay_thread.join(timeout=1)
+
             if cancel_event.is_set():
                 kept = _joined(store, job_id)
                 store.mark_cancelled(job_id, kept)
                 return kept
-            store.save_chunk(job_id, index, start_s, end_s, text)
+            if first_error is not None:
+                raise first_error
+
         text = _joined(store, job_id)
         store.finish(job_id, text)
         return text
@@ -397,15 +501,20 @@ class Jobs:
         transcribe_piece,
         prepare=None,
         work_root: Path | None = None,
+        max_concurrency: int = 1,
     ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         self._store = JobStore(path)
         self._plan = plan
         self._transcribe_piece = transcribe_piece
         self._prepare = prepare
         self._work_root = work_root
+        self._max_concurrency = max_concurrency
         self._threads: dict[str, threading.Thread] = {}
         self._threads_lock = threading.Lock()
-        self._slot = threading.Lock()
+        self._slot = threading.BoundedSemaphore(max_concurrency)
+        self._request_semaphore = threading.BoundedSemaphore(max_concurrency)
 
     def transcribe(
         self,
@@ -549,7 +658,10 @@ class Jobs:
                             return
                         self._store.mark_running(job_id)
                         if self._prepare is not None:
-                            _call_with_cancel(self._prepare, (audio, settings, folder), cancelled)
+                            with _acquire_slot(self._request_semaphore, cancelled):
+                                _call_with_cancel(
+                                    self._prepare, (audio, settings, folder), cancelled
+                                )
                             if cancelled.is_set():
                                 self._store.mark_cancelled(job_id, _joined(self._store, job_id))
                                 return
@@ -569,7 +681,16 @@ class Jobs:
                                 audio, settings, start_s, end_s, cancel_event, work_path
                             )
 
-                        run_job(self._store, job_id, spans, one, folder, cancelled=cancelled)
+                        run_job(
+                            self._store,
+                            job_id,
+                            spans,
+                            one,
+                            folder,
+                            cancelled=cancelled,
+                            max_concurrency=self._max_concurrency,
+                            request_semaphore=self._request_semaphore,
+                        )
                     except Exception as exc:
                         if cancelled.is_set():
                             if self._store.get(job_id).state not in {"done", "cancelled", "failed"}:

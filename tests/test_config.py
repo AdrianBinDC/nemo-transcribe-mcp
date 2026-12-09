@@ -248,3 +248,72 @@ def test_audio_root_loads_from_environment(tmp_path: Path) -> None:
     )
 
     assert config.audio_root == "/data/audio"
+
+
+def test_max_concurrency_defaults_to_one(tmp_path: Path) -> None:
+    config = load_config(
+        {"NEMOTRON_BASE_URL": "http://127.0.0.1:8010/v1"},
+        path=tmp_path / "missing.toml",
+    )
+
+    assert config.max_concurrency == 1
+
+
+def test_max_concurrency_loads_from_env_and_overrides_config_toml(tmp_path: Path) -> None:
+    saved = tmp_path / "config.toml"
+    saved.write_text(
+        'base_url = "http://127.0.0.1:8010/v1"\nmax_concurrency = 2\n',
+        encoding="utf-8",
+    )
+
+    from_file = load_config({}, path=saved)
+    assert from_file.max_concurrency == 2
+
+    from_env = load_config({"NEMOTRON_MAX_CONCURRENCY": "4"}, path=saved)
+    assert from_env.max_concurrency == 4
+
+
+def test_max_concurrency_accepts_string_and_blank_in_config_toml(tmp_path: Path) -> None:
+    saved = tmp_path / "config.toml"
+    saved.write_text(
+        'base_url = "http://127.0.0.1:8010/v1"\nmax_concurrency = "3"\n',
+        encoding="utf-8",
+    )
+    assert load_config({}, path=saved).max_concurrency == 3
+
+    saved.write_text(
+        'base_url = "http://127.0.0.1:8010/v1"\nmax_concurrency = ""\n',
+        encoding="utf-8",
+    )
+    assert load_config({}, path=saved).max_concurrency == 1
+
+
+@pytest.mark.parametrize("raw", ["0", "-2", "nope", "1.5"])
+def test_invalid_env_max_concurrency_is_rejected(tmp_path: Path, raw: str) -> None:
+    with pytest.raises(ValueError, match="NEMOTRON_MAX_CONCURRENCY"):
+        load_config(
+            {
+                "NEMOTRON_BASE_URL": "http://127.0.0.1:8010/v1",
+                "NEMOTRON_MAX_CONCURRENCY": raw,
+            },
+            path=tmp_path / "missing.toml",
+        )
+
+
+@pytest.mark.parametrize(
+    "toml_line",
+    [
+        "max_concurrency = 0",
+        "max_concurrency = -1",
+        "max_concurrency = true",
+        "max_concurrency = 2.5",
+    ],
+)
+def test_invalid_toml_max_concurrency_is_rejected(tmp_path: Path, toml_line: str) -> None:
+    saved = tmp_path / "config.toml"
+    saved.write_text(
+        f'base_url = "http://127.0.0.1:8010/v1"\n{toml_line}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="NEMOTRON_MAX_CONCURRENCY"):
+        load_config({}, path=saved)

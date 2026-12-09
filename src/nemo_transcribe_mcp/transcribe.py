@@ -1,9 +1,14 @@
 import base64
+import concurrent.futures
+import contextlib
 import json
+import os
+import secrets
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -23,7 +28,47 @@ from nemo_transcribe_mcp.tokens import QA_MAX_TOKENS, output_token_cap
 HARD_MAX_S = 3300
 SPLIT_OVERLAP_S = 10.0
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_NORM_LOCKS_GUARD = threading.Lock()
+_NORM_LOCKS: dict[Path, tuple[threading.Lock, int]] = {}
 log = get_logger("transcribe")
+
+
+@contextlib.contextmanager
+def _path_lock(path: Path) -> Iterator[None]:
+    key = path.resolve()
+    with _NORM_LOCKS_GUARD:
+        lock, count = _NORM_LOCKS.get(key, (threading.Lock(), 0))
+        _NORM_LOCKS[key] = (lock, count + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _NORM_LOCKS_GUARD:
+            current_lock, current_count = _NORM_LOCKS[key]
+            if current_count <= 1:
+                del _NORM_LOCKS[key]
+            else:
+                _NORM_LOCKS[key] = (current_lock, current_count - 1)
+
+
+def _ensure_normalized_wav(
+    source: Path,
+    wav_path: Path,
+    *,
+    cancelled: threading.Event | None = None,
+) -> None:
+    if wav_path.is_file():
+        return
+    with _path_lock(wav_path):
+        if wav_path.is_file():
+            return
+        tmp_wav = wav_path.with_name(f".{wav_path.stem}-{secrets.token_hex(6)}.wav")
+        try:
+            normalize_to_pcm(source, tmp_wav, cancelled=cancelled)
+            os.replace(tmp_wav, wav_path)
+        except BaseException:
+            tmp_wav.unlink(missing_ok=True)
+            raise
 
 
 class IncompleteTranscript(Exception):
@@ -355,8 +400,7 @@ def transcribe_prepared_span(
     if cancelled.is_set():
         raise RuntimeError("aborted")
     wav_path = work / "norm.wav"
-    if not wav_path.is_file():
-        normalize_to_pcm(source, wav_path, cancelled=cancelled)
+    _ensure_normalized_wav(source, wav_path, cancelled=cancelled)
     headers: dict[str, str] = {}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
@@ -414,7 +458,10 @@ def transcribe_file(
     speakers: bool = False,
     style: str = "verbatim",
     prompt: str | None = None,
+    max_concurrency: int = 1,
 ) -> str:
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be at least 1")
     headers: dict[str, str] = {}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
@@ -424,21 +471,45 @@ def transcribe_file(
         spans = prepare_pieces(path, work, speakers=speakers, hard_max_s=hard_max_s)
         wav_path = work / "norm.wav"
         with httpx.Client(transport=transport, timeout=1800.0) as client:
-            parts = [
-                _transcribe_span(
-                    client,
-                    config,
-                    url,
-                    headers,
-                    wav_path,
-                    work,
-                    start_s,
-                    end_s,
-                    f"piece{index}",
-                    can_split=True,
-                    style=style,
-                    prompt=prompt,
-                )
-                for index, (start_s, end_s) in enumerate(spans)
-            ]
+            if max_concurrency == 1 or len(spans) <= 1:
+                parts = [
+                    _transcribe_span(
+                        client,
+                        config,
+                        url,
+                        headers,
+                        wav_path,
+                        work,
+                        start_s,
+                        end_s,
+                        f"piece{index}",
+                        can_split=True,
+                        style=style,
+                        prompt=prompt,
+                    )
+                    for index, (start_s, end_s) in enumerate(spans)
+                ]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(max_concurrency, len(spans))
+                ) as executor:
+                    futures = [
+                        executor.submit(
+                            _transcribe_span,
+                            client,
+                            config,
+                            url,
+                            headers,
+                            wav_path,
+                            work,
+                            start_s,
+                            end_s,
+                            f"piece{index}",
+                            can_split=True,
+                            style=style,
+                            prompt=prompt,
+                        )
+                        for index, (start_s, end_s) in enumerate(spans)
+                    ]
+                    parts = [future.result() for future in futures]
     return stitch_transcripts(parts)
