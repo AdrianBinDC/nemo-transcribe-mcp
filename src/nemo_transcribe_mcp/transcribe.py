@@ -222,16 +222,6 @@ def prepare_language_clip(
     return [(start_s, end_s)]
 
 
-def prepare_clip(path: Path, work: Path, *, max_seconds: float) -> list[tuple[float, float]]:
-    if not path.is_file():
-        raise FileNotFoundError(f"No file at {path}")
-    if max_seconds <= 0:
-        raise ValueError("clip_seconds must be greater than 0")
-    wav_path = work / "norm.wav"
-    normalize_to_pcm(path, wav_path, max_seconds=max_seconds)
-    return [(0.0, _duration_s(wav_path))]
-
-
 def prepare_pieces(
     path: Path,
     work: Path,

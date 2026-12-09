@@ -39,8 +39,11 @@ jobs:
       - name: Check Python formatting with Ruff
         run: uv run ruff format --check .
 
-      - name: Run the test suite
-        run: uv run pytest -q
+      - name: Check for dead code with Vulture
+        run: uv run vulture
+
+      - name: Run the test suite with coverage
+        run: uv run pytest -q --cov=nemo_transcribe_mcp --cov-report=term-missing
 
       - name: Set up Node.js
         uses: actions/setup-node@v7

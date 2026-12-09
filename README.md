@@ -219,8 +219,9 @@ Language ID is weaker for Latvian and Slovenian and unavailable for Bengali, Mar
 ## Development
 
 ```bash
-uv run pytest
+uv run pytest --cov=nemo_transcribe_mcp --cov-report=term-missing
 uv run ruff check . && uv run ruff format --check .
+uv run vulture
 npm install && npm run check:yaml
 ```
 

@@ -3,7 +3,6 @@ from nemo_transcribe_mcp.prompts import (
     prompt_for,
     system_for,
     translation_prompt,
-    verbatim_prompt,
 )
 
 CARD_VERBATIM = (
@@ -33,7 +32,7 @@ CARD_RAW = (
 
 
 def test_verbatim_prompt_matches_the_model_card() -> None:
-    assert verbatim_prompt() == CARD_VERBATIM
+    assert prompt_for("verbatim") == CARD_VERBATIM
 
 
 def test_clean_prompt_matches_the_model_card() -> None:

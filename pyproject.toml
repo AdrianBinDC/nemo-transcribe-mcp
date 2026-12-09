@@ -26,7 +26,9 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-cov>=6",
     "ruff>=0.17.3",
+    "vulture>=2.14",
 ]
 
 [tool.pytest.ini_options]
@@ -49,8 +51,25 @@ select = [
     "B",
     "SIM",
     "BLE",
+    "ARG",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 # Job worker must catch unexpected failures so the job store can mark them failed.
 "src/nemo_transcribe_mcp/jobs.py" = ["BLE001"]
+# Test doubles and callbacks intentionally ignore unused parameters.
+"tests/*.py" = ["ARG"]
+
+[tool.vulture]
+paths = ["src"]
+min_confidence = 60
+ignore_decorators = ["@server.tool", "@server.custom_route"]
+ignore_names = [
+    "dispatch",        # Starlette BaseHTTPMiddleware hook
+    "row_factory",     # sqlite3.Connection stdlib attribute
+    "debug",           # Logger.debug public logging method
+    "transcribe_file", # Public synchronous library entrypoint
+]
+
+[tool.coverage.report]
+fail_under = 82
