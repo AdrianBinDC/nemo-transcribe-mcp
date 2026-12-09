@@ -1,5 +1,8 @@
 import os
 import re
+import shutil
+import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -7,7 +10,10 @@ from urllib.parse import parse_qs, urlparse
 from platformdirs import user_data_dir
 
 
-def _data_root() -> Path:
+def _data_root(work_root: Path | None = None) -> Path:
+    if work_root is not None:
+        work_root.mkdir(parents=True, exist_ok=True)
+        return work_root
     work = os.environ.get("WORK_ROOT", "").strip()
     if work:
         root = Path(work)
@@ -18,6 +24,29 @@ def _data_root() -> Path:
 
 _HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 _ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_TEMP_SUFFIXES = {".part", ".ytdl", ".tmp", ".temp"}
+_LOCKS_GUARD = threading.Lock()
+_VIDEO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _video_lock(video: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        lock = _VIDEO_LOCKS.get(video)
+        if lock is None:
+            lock = threading.Lock()
+            _VIDEO_LOCKS[video] = lock
+        return lock
+
+
+def _ready_audio(folder: Path) -> Path | None:
+    for path in sorted(folder.glob("audio.*")):
+        if not path.is_file():
+            continue
+        suffixes = [part.lower() for part in path.suffixes]
+        if any(suffix in _TEMP_SUFFIXES or suffix.startswith(".part") for suffix in suffixes):
+            continue
+        return path
+    return None
 
 
 def video_id(url: str) -> str | None:
@@ -58,33 +87,40 @@ def resolve_audio(
     return fetch(text)
 
 
-def download_youtube(url: str) -> Path:
+def download_youtube(url: str, *, work_root: Path | None = None) -> Path:
     found = video_id(url)
     if found is None:
         raise ValueError("This YouTube link has no video.")
-    folder = _data_root() / "youtube" / found
-    folder.mkdir(parents=True, exist_ok=True)
-    ready = sorted(folder.glob("audio.*"))
-    if ready:
-        return ready[0]
-    import yt_dlp
+    with _video_lock(found):
+        folder = _data_root(work_root) / "youtube" / found
+        folder.mkdir(parents=True, exist_ok=True)
+        cached = _ready_audio(folder)
+        if cached is not None:
+            return cached
+        import yt_dlp
 
-    options = {
-        "format": "bestaudio/best",
-        "outtmpl": str(folder / "audio.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(options) as client:
-            client.extract_info(url, download=True)
-    except Exception as exc:
-        raise ValueError(f"YouTube download failed: {exc}") from exc
-    ready = sorted(folder.glob("audio.*"))
-    if not ready:
-        raise ValueError("YouTube did not return an audio file.")
-    return ready[0]
+        staging = Path(tempfile.mkdtemp(prefix=".dl-", dir=folder))
+        try:
+            options = {
+                "format": "bestaudio/best",
+                "outtmpl": str(staging / "audio.%(ext)s"),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(options) as client:
+                    client.extract_info(url, download=True)
+            except Exception as exc:
+                raise ValueError(f"YouTube download failed: {exc}") from exc
+            downloaded = _ready_audio(staging)
+            if downloaded is None:
+                raise ValueError("YouTube did not return an audio file.")
+            target = folder / downloaded.name
+            os.replace(downloaded, target)
+            return target
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _host(hostname: str) -> str:
