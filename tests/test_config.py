@@ -80,6 +80,20 @@ def test_language_accepts_a_code_or_a_name(tmp_path: Path) -> None:
     assert config.target_language == "en"
 
 
+def test_non_english_iso_codes_are_preserved(tmp_path: Path) -> None:
+    config = load_config(
+        {
+            "NEMOTRON_BASE_URL": "http://127.0.0.1:8010/v1",
+            "NEMOTRON_SOURCE_LANGUAGE": "pl",
+            "NEMOTRON_TARGET_LANGUAGE": "fr",
+        },
+        path=tmp_path / "missing.toml",
+    )
+
+    assert config.source_language == "pl"
+    assert config.target_language == "fr"
+
+
 def test_unknown_language_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="NEMOTRON_TARGET_LANGUAGE"):
         load_config(
