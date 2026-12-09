@@ -89,7 +89,12 @@ def _bearer_app(app, token: str):
 
 
 def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
-    fetch = download_youtube if fetch_youtube is None else fetch_youtube
+    work_root = Path(config.work_root) if config.work_root else None
+
+    def default_fetch(url: str) -> Path:
+        return download_youtube(url, work_root=work_root)
+
+    fetch = default_fetch if fetch_youtube is None else fetch_youtube
     audio_root = Path(config.audio_root) if config.audio_root else None
 
     def audio_file(path: str) -> Path:
