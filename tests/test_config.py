@@ -227,3 +227,24 @@ def test_bad_mcp_port_is_rejected(tmp_path: Path) -> None:
             },
             path=tmp_path / "missing.toml",
         )
+
+
+def test_audio_root_defaults_to_blank(tmp_path: Path) -> None:
+    config = load_config(
+        {"NEMOTRON_BASE_URL": "http://127.0.0.1:8010/v1"},
+        path=tmp_path / "missing.toml",
+    )
+
+    assert config.audio_root == ""
+
+
+def test_audio_root_loads_from_environment(tmp_path: Path) -> None:
+    config = load_config(
+        {
+            "NEMOTRON_BASE_URL": "http://127.0.0.1:8010/v1",
+            "AUDIO_ROOT": "/data/audio",
+        },
+        path=tmp_path / "missing.toml",
+    )
+
+    assert config.audio_root == "/data/audio"

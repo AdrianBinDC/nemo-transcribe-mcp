@@ -32,6 +32,7 @@ class Config:
     mcp_port: int = 8080
     mcp_auth_token: str = ""
     work_root: str = ""
+    audio_root: str = ""
 
 
 def default_config_path() -> Path:
@@ -127,6 +128,7 @@ def load_config(
     if transport == "http" and not mcp_auth_token:
         raise ValueError("MCP_AUTH_TOKEN is required when MCP_TRANSPORT=http.")
     work_root = pick("WORK_ROOT", "work_root", "")
+    audio_root = pick("AUDIO_ROOT", "audio_root", "")
 
     return Config(
         base_url=base_url,
@@ -141,4 +143,5 @@ def load_config(
         mcp_port=mcp_port,
         mcp_auth_token=mcp_auth_token,
         work_root=work_root,
+        audio_root=audio_root,
     )

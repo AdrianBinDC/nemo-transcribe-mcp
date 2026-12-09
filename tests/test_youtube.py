@@ -39,6 +39,104 @@ def test_a_file_path_is_left_alone(tmp_path: Path) -> None:
     assert resolve_audio(str(audio), lambda url: tmp_path / "nope") == audio
 
 
+def test_audio_root_accepts_relative_and_absolute_paths_inside_root(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    nested = root / "sub"
+    nested.mkdir(parents=True)
+    clip = nested / "clip.wav"
+    clip.write_bytes(b"audio")
+
+    assert resolve_audio("sub/clip.wav", lambda url: tmp_path / "nope", audio_root=root) == (
+        clip.resolve()
+    )
+    assert resolve_audio(str(clip), lambda url: tmp_path / "nope", audio_root=root) == (
+        clip.resolve()
+    )
+
+
+def test_audio_root_rejects_traversal_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    root.mkdir()
+    (tmp_path / "secret.wav").write_bytes(b"secret")
+
+    with pytest.raises(ValueError, match="Audio path must be inside"):
+        resolve_audio("../secret.wav", lambda url: tmp_path / "nope", audio_root=root)
+
+
+def test_audio_root_rejects_absolute_path_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    root.mkdir()
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"secret")
+
+    with pytest.raises(ValueError, match="Audio path must be inside"):
+        resolve_audio(str(outside), lambda url: tmp_path / "nope", audio_root=root)
+
+
+def test_audio_root_rejects_symlink_pointing_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    root.mkdir()
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"secret")
+    escape = root / "escape.wav"
+    escape.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="Audio path must be inside"):
+        resolve_audio("escape.wav", lambda url: tmp_path / "nope", audio_root=root)
+
+
+def test_audio_root_still_allows_youtube_links(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    root.mkdir()
+    downloaded = tmp_path / "work" / "audio.m4a"
+
+    assert resolve_audio(_SHORT, lambda url: downloaded, audio_root=root) == downloaded
+
+
+@pytest.mark.anyio
+async def test_build_server_enforces_audio_root(tmp_path: Path) -> None:
+    root = tmp_path / "audio"
+    root.mkdir()
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"secret")
+    inside = root / "clip.wav"
+    inside.write_bytes(b"audio")
+    seen: list[Path] = []
+
+    def piece(path, settings, start, end, cancelled, work) -> str:
+        seen.append(path)
+        return "ok"
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=lambda path, settings, work: [(0.0, 1.0)],
+        transcribe_piece=piece,
+    )
+    server = build_server(
+        jobs,
+        Config(
+            base_url="http://127.0.0.1:8010/v1",
+            model="m",
+            api_key="",
+            audio_root=str(root),
+        ),
+    )
+    try:
+        with pytest.raises(Exception) as raised:
+            await server.call_tool("transcribe", {"path": str(outside), "wait_seconds": 1})
+        assert "Audio path must be inside" in str(raised.value.__cause__)
+
+        text = (
+            (await server.call_tool("transcribe", {"path": "clip.wav", "wait_seconds": 2}))
+            .content[0]
+            .text
+        )
+        assert text == "ok"
+        assert seen == [inside.resolve()]
+    finally:
+        jobs.close()
+
+
 @pytest.mark.anyio
 async def test_transcribe_saves_a_youtube_link_before_the_job(tmp_path: Path) -> None:
     saved = tmp_path / "audio.m4a"
