@@ -37,11 +37,20 @@ def video_id(url: str) -> str | None:
     return None
 
 
-def resolve_audio(path: str, fetch: Callable[[str], Path]) -> Path:
+def resolve_audio(
+    path: str, fetch: Callable[[str], Path], *, audio_root: Path | None = None
+) -> Path:
     text = path.strip()
     parsed = urlparse(text)
     if parsed.scheme not in {"http", "https"}:
-        return Path(text).expanduser()
+        raw = Path(text).expanduser()
+        if audio_root is None:
+            return raw
+        root = audio_root.expanduser().resolve()
+        candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError(f"Audio path must be inside {root}")
+        return candidate
     if video_id(text) is None:
         if _youtube(text):
             raise ValueError("This YouTube link has no video.")

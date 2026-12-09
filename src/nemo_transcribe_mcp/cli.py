@@ -1,5 +1,6 @@
 import functools
 import json
+import secrets
 import sys
 import threading
 from collections.abc import Callable
@@ -63,31 +64,36 @@ def jobs_db_path(work_root: str = "") -> Path:
 
 
 def _bearer_app(app, token: str):
-    from starlette.middleware.base import BaseHTTPMiddleware
-    from starlette.requests import Request
     from starlette.responses import JSONResponse
 
-    class BearerGate(BaseHTTPMiddleware):
+    class BearerGate:
         def __init__(self, asgi_app, expected: str) -> None:
-            super().__init__(asgi_app)
-            self.expected = expected
+            self.app = asgi_app
+            self.expected = f"Bearer {expected}".encode()
 
-        async def dispatch(self, request: Request, call_next):
-            if request.url.path == "/healthz":
-                return await call_next(request)
-            header = request.headers.get("authorization", "")
-            if header != f"Bearer {self.expected}":
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
-            return await call_next(request)
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") != "http" or scope.get("path") == "/healthz":
+                await self.app(scope, receive, send)
+                return
+            header = ""
+            for key, value in scope.get("headers", ()):
+                if key.lower() == b"authorization":
+                    header = value.decode("latin-1")
+                    break
+            if not secrets.compare_digest(header.encode("utf-8"), self.expected):
+                await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
 
     return BearerGate(app, token)
 
 
 def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
     fetch = download_youtube if fetch_youtube is None else fetch_youtube
+    audio_root = Path(config.audio_root) if config.audio_root else None
 
     def audio_file(path: str) -> Path:
-        return resolve_audio(path, fetch)
+        return resolve_audio(path, fetch, audio_root=audio_root)
 
     server = MCPServer(
         name="nemo-transcribe",

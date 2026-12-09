@@ -65,7 +65,6 @@ paths = ["src"]
 min_confidence = 60
 ignore_decorators = ["@server.tool", "@server.custom_route"]
 ignore_names = [
-    "dispatch",        # Starlette BaseHTTPMiddleware hook
     "row_factory",     # sqlite3.Connection stdlib attribute
     "debug",           # Logger.debug public logging method
     "transcribe_file", # Public synchronous library entrypoint
