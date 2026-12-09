@@ -1,10 +1,13 @@
+import functools
 import json
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlparse
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from platformdirs import user_data_dir
 
 from nemo_transcribe_mcp.config import Config, default_config_path, load_config
@@ -36,6 +39,19 @@ from nemo_transcribe_mcp.transcribe import (
 from nemo_transcribe_mcp.youtube import download_youtube, resolve_audio
 
 log = get_logger("server")
+
+_EXPECTED_TOOL_ERRORS = (ValueError, RuntimeError, FileNotFoundError)
+
+
+def _tool_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    @functools.wraps(fn)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return fn(*args, **kwargs)
+        except _EXPECTED_TOOL_ERRORS as exc:
+            raise ToolError(str(exc)) from exc
+
+    return wrapped
 
 
 def jobs_db_path(work_root: str = "") -> Path:
@@ -105,6 +121,20 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "prompts_version": prompts_version(),
         }
 
+    def run_job(audio: Path, job_settings: dict[str, object], wait_seconds: float) -> str:
+        outcome = jobs.transcribe(audio, job_settings, wait_seconds=wait_seconds)
+        if isinstance(outcome, str):
+            return outcome
+        if outcome.get("state") == "failed":
+            raise ToolError(str(jobs.result(str(outcome["job_id"]))))
+        return json.dumps(outcome)
+
+    def lookup_job[T](job_id: str, action: Callable[[], T]) -> T:
+        try:
+            return action()
+        except KeyError as exc:
+            raise ToolError(f"Unknown job_id: {job_id}") from exc
+
     @server.tool(
         description=(
             "Speech to text for one audio file or one YouTube link. "
@@ -121,6 +151,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def transcribe(
         path: str, speakers: int = 0, style: str = "verbatim", wait_seconds: float = 25
     ) -> str:
@@ -133,19 +164,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be 0 or more")
         prompt_for(style)
-        try:
-            outcome = jobs.transcribe(
-                audio_file(path),
-                settings(speakers, style),
-                wait_seconds=wait_seconds,
-            )
-        except IncompleteTranscript as exc:
-            raise RuntimeError(f"transcript was cut off: {exc.text}") from exc
-        if isinstance(outcome, str):
-            return outcome
-        if outcome.get("state") == "failed":
-            raise RuntimeError(str(jobs.result(str(outcome["job_id"]))))
-        return json.dumps(outcome)
+        return run_job(audio_file(path), settings(speakers, style), wait_seconds)
 
     @server.tool(
         description=(
@@ -163,6 +182,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def translate(
         path: str,
         target_language: str = "",
@@ -182,29 +202,21 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             target_name = translation_name(written)
             detect_source = True
             fallback_source = config.source_language
-        try:
-            outcome = jobs.transcribe(
-                audio_file(path),
-                {
-                    "speakers": 0,
-                    "style": "translation",
-                    "source_language": source_name,
-                    "target_language": target_name,
-                    "detect_source": detect_source,
-                    "fallback_source": fallback_source,
-                    "prompt": translation_prompt(target_name),
-                    "model": config.model,
-                    "prompts_version": prompts_version(),
-                },
-                wait_seconds=wait_seconds,
-            )
-        except IncompleteTranscript as exc:
-            raise RuntimeError(f"transcript was cut off: {exc.text}") from exc
-        if isinstance(outcome, str):
-            return outcome
-        if outcome.get("state") == "failed":
-            raise RuntimeError(str(jobs.result(str(outcome["job_id"]))))
-        return json.dumps(outcome)
+        return run_job(
+            audio_file(path),
+            {
+                "speakers": 0,
+                "style": "translation",
+                "source_language": source_name,
+                "target_language": target_name,
+                "detect_source": detect_source,
+                "fallback_source": fallback_source,
+                "prompt": translation_prompt(target_name),
+                "model": config.model,
+                "prompts_version": prompts_version(),
+            },
+            wait_seconds,
+        )
 
     @server.tool(
         description=(
@@ -218,6 +230,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def ask_about_audio(
         path: str,
         question: str,
@@ -232,29 +245,21 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             raise ValueError("wait_seconds must be 0 or more")
         audio = audio_file(path)
         start_s, end_s = question_span(media_duration_s(audio), start, end)
-        try:
-            outcome = jobs.transcribe(
-                audio,
-                {
-                    "speakers": 0,
-                    "style": "audio_qa",
-                    "prompt": question.strip(),
-                    "system": system_for("audio_qa"),
-                    "show_reasoning": show_reasoning,
-                    "start_s": start_s,
-                    "end_s": end_s,
-                    "model": config.model,
-                    "prompts_version": prompts_version(),
-                },
-                wait_seconds=wait_seconds,
-            )
-        except IncompleteTranscript as exc:
-            raise RuntimeError(f"answer was cut off: {exc.text}") from exc
-        if isinstance(outcome, str):
-            return outcome
-        if outcome.get("state") == "failed":
-            raise RuntimeError(str(jobs.result(str(outcome["job_id"]))))
-        return json.dumps(outcome)
+        return run_job(
+            audio,
+            {
+                "speakers": 0,
+                "style": "audio_qa",
+                "prompt": question.strip(),
+                "system": system_for("audio_qa"),
+                "show_reasoning": show_reasoning,
+                "start_s": start_s,
+                "end_s": end_s,
+                "model": config.model,
+                "prompts_version": prompts_version(),
+            },
+            wait_seconds,
+        )
 
     @server.tool(
         description=(
@@ -266,6 +271,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def identify_language(
         path: str,
         candidates: list[str] | None = None,
@@ -278,27 +284,19 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be 0 or more")
         prompt = language_id_prompt(label_set, candidates)
-        try:
-            outcome = jobs.transcribe(
-                audio_file(path),
-                {
-                    "speakers": 0,
-                    "style": "language_id",
-                    "label_set": "candidates" if candidates else label_set,
-                    "clip_seconds": clip_seconds,
-                    "prompt": prompt,
-                    "model": config.model,
-                    "prompts_version": prompts_version(),
-                },
-                wait_seconds=wait_seconds,
-            )
-        except IncompleteTranscript as exc:
-            raise RuntimeError(f"transcript was cut off: {exc.text}") from exc
-        if isinstance(outcome, str):
-            return outcome
-        if outcome.get("state") == "failed":
-            raise RuntimeError(str(jobs.result(str(outcome["job_id"]))))
-        return json.dumps(outcome)
+        return run_job(
+            audio_file(path),
+            {
+                "speakers": 0,
+                "style": "language_id",
+                "label_set": "candidates" if candidates else label_set,
+                "clip_seconds": clip_seconds,
+                "prompt": prompt,
+                "model": config.model,
+                "prompts_version": prompts_version(),
+            },
+            wait_seconds,
+        )
 
     @server.tool(
         description=(
@@ -310,6 +308,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def list_languages() -> str:
         return json.dumps(supported_languages())
 
@@ -321,10 +320,13 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def get_job_status(job_id: str, wait_seconds: float = 0) -> str:
         if not 0 <= wait_seconds <= 45:
             raise ValueError("wait_seconds must be from 0 to 45")
-        return json.dumps(jobs.status(job_id, wait_seconds=wait_seconds))
+        return json.dumps(
+            lookup_job(job_id, lambda: jobs.status(job_id, wait_seconds=wait_seconds))
+        )
 
     @server.tool(
         description=(
@@ -334,17 +336,19 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def get_job_result(
         job_id: str, format: str = "text", offset: int = 0, limit: int = 8000
     ) -> str:
         if format != "text":
             raise ValueError("only text results are stored")
-        return jobs.result(job_id, offset=offset, limit=limit)
+        return lookup_job(job_id, lambda: jobs.result(job_id, offset=offset, limit=limit))
 
     @server.tool(
         description="Jobs on this machine, newest first. Use this to recover a job id.",
         structured_output=False,
     )
+    @_tool_errors
     def list_jobs(state: str = "", limit: int = 20) -> str:
         rows = jobs.list()
         if state:
@@ -358,8 +362,9 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         ),
         structured_output=False,
     )
+    @_tool_errors
     def cancel_job(job_id: str) -> str:
-        return json.dumps(jobs.cancel(job_id))
+        return json.dumps(lookup_job(job_id, lambda: jobs.cancel(job_id)))
 
     return server
 
