@@ -1,5 +1,7 @@
 # MCP client image only. Does not include model weights or vLLM.
-FROM python:3.15-slim-bookworm
+FROM python:3.12-slim-bookworm
+
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /bin/uv
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
@@ -7,13 +9,15 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 
-RUN pip install --no-cache-dir . \
+RUN UV_PYTHON_DOWNLOADS=never uv sync --frozen --no-dev --no-editable --no-cache \
     && useradd --create-home --uid 1000 mcp \
     && mkdir -p /data/audio /data/work \
     && chown -R mcp:mcp /data /app
+
+ENV PATH="/app/.venv/bin:$PATH"
 
 USER mcp
 

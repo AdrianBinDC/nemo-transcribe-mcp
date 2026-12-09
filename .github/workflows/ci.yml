@@ -56,3 +56,6 @@ jobs:
 
       - name: Check YAML with Prettier
         run: npm run check:yaml
+
+      - name: Build Docker image
+        run: docker build -t nemo-transcribe-mcp:ci .
