@@ -505,3 +505,154 @@ def test_jobs_close_closes_sqlite_connection_idempotently(tmp_path: Path) -> Non
 
     unclosed = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert unclosed == []
+
+
+def test_settings_json_migrates_legacy_db_and_skips_null_rows(tmp_path: Path) -> None:
+    db = tmp_path / "jobs.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY,
+            idem_key TEXT NOT NULL,
+            state TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            result_text TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO jobs (id, idem_key, state, source_path)
+        VALUES ('j_legacy', 'k_legacy', 'queued', '/tmp/legacy.wav');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = JobStore(db)
+    assert store.queued_jobs() == []
+
+    audio = _audio(tmp_path)
+    settings = {"speakers": 2, "style": "clean", "model": "m", "prompts_version": "v1"}
+    job = store.submit(audio, settings)
+    queued = store.queued_jobs()
+    store.close()
+
+    assert queued == [(job.id, audio, settings)]
+
+
+def test_resume_queued_resumes_interrupted_jobs_with_preserved_chunks(tmp_path: Path) -> None:
+    db = tmp_path / "jobs.db"
+    audio = _audio(tmp_path)
+    settings = {"speakers": 0, "style": "verbatim", "model": "m", "prompts_version": "v1"}
+
+    store = JobStore(db)
+    job = store.submit(audio, settings)
+    store.mark_running(job.id)
+    store.save_chunk(job.id, 0, 0.0, 1.0, "chunk zero")
+    store.close()
+
+    seen_settings: list[dict[str, object]] = []
+    seen_starts: list[float] = []
+
+    def plan(
+        path: Path,
+        job_settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> list[tuple[float, float]]:
+        seen_settings.append(dict(job_settings))
+        return [(0.0, 1.0), (1.0, 2.0)]
+
+    def piece(
+        path: Path,
+        job_settings: dict[str, object],
+        start: float,
+        end: float,
+        cancelled: threading.Event,
+        work: Path,
+    ) -> str:
+        seen_starts.append(start)
+        return "chunk one"
+
+    jobs = Jobs(db, plan=plan, transcribe_piece=piece)
+    assert jobs.resume_queued() == 1
+    status = jobs.status(job.id, wait_seconds=2)
+    text = jobs.result(job.id)
+    jobs.close()
+
+    assert status["state"] == "done"
+    assert seen_settings == [settings]
+    assert seen_starts == [1.0]
+    assert text == "chunk zero\nchunk one"
+
+
+def test_cancel_during_prepare_marks_job_cancelled(tmp_path: Path) -> None:
+    audio = _audio(tmp_path)
+    entered = threading.Event()
+    plan_called = threading.Event()
+
+    def prepare(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> None:
+        entered.set()
+        if cancelled.wait(2):
+            raise RuntimeError("aborted")
+
+    def plan(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> list[tuple[float, float]]:
+        plan_called.set()
+        return [(0.0, 1.0)]
+
+    jobs = Jobs(
+        tmp_path / "jobs.db",
+        plan=plan,
+        transcribe_piece=lambda *_: "nope",
+        prepare=prepare,
+    )
+    started = jobs.transcribe(audio, _settings(), wait_seconds=0)
+    assert isinstance(started, dict)
+    assert entered.wait(1)
+    jobs.cancel(started["job_id"])
+    status = jobs.status(started["job_id"], wait_seconds=2)
+    jobs.close()
+
+    assert status["state"] == "cancelled"
+    assert not plan_called.is_set()
+
+
+def test_cancel_during_plan_marks_job_cancelled_and_preserves_chunks(tmp_path: Path) -> None:
+    db = tmp_path / "jobs.db"
+    audio = _audio(tmp_path)
+    store = JobStore(db)
+    job = store.submit(audio, _settings())
+    store.save_chunk(job.id, 0, 0.0, 1.0, "kept chunk")
+    store.close()
+
+    entered = threading.Event()
+
+    def plan(
+        path: Path,
+        settings: dict[str, object],
+        work: Path,
+        cancelled: threading.Event,
+    ) -> list[tuple[float, float]]:
+        entered.set()
+        cancelled.wait(2)
+        return [(0.0, 1.0), (1.0, 2.0)]
+
+    jobs = Jobs(db, plan=plan, transcribe_piece=lambda *_: "nope")
+    assert jobs.resume_queued() == 1
+    assert entered.wait(1)
+    jobs.cancel(job.id)
+    status = jobs.status(job.id, wait_seconds=2)
+    text = jobs.result(job.id)
+    jobs.close()
+
+    assert status["state"] == "cancelled"
+    assert text == "kept chunk"

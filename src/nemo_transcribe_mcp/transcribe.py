@@ -22,6 +22,7 @@ from nemo_transcribe_mcp.tokens import QA_MAX_TOKENS, output_token_cap
 
 HARD_MAX_S = 3300
 SPLIT_OVERLAP_S = 10.0
+_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 log = get_logger("transcribe")
 
 
@@ -50,15 +51,36 @@ def _duration_s(path: Path) -> float:
     return float(json.loads(proc.stdout)["format"]["duration"])
 
 
-def _pieces_for(path: Path, duration_s: float, hard_max_s: float, speakers: bool) -> list[Piece]:
+def _pieces_for(
+    path: Path,
+    duration_s: float,
+    hard_max_s: float,
+    speakers: bool,
+    *,
+    cancelled: threading.Event | None = None,
+) -> list[Piece]:
     if duration_s <= hard_max_s:
         return [Piece(0.0, duration_s)]
-    silences = detect_silences(path)
+    silences = (
+        detect_silences(path) if cancelled is None else detect_silences(path, cancelled=cancelled)
+    )
     pieces = plan_pieces(duration_s, silences, hard_max_s=hard_max_s, speakers=speakers)
     if any(piece.follows_hard_cut for piece in pieces):
-        silences = detect_silences(path, noise_db=-30, min_silence_s=0.3)
+        silences = (
+            detect_silences(path, noise_db=-30, min_silence_s=0.3)
+            if cancelled is None
+            else detect_silences(path, noise_db=-30, min_silence_s=0.3, cancelled=cancelled)
+        )
         pieces = plan_pieces(duration_s, silences, hard_max_s=hard_max_s, speakers=speakers)
     return pieces
+
+
+def _wait_for_retry(delay: float, cancelled: threading.Event | None) -> None:
+    if cancelled is None:
+        time.sleep(delay)
+        return
+    if cancelled.wait(delay):
+        raise RuntimeError("aborted")
 
 
 def answer_text(message: dict[str, object], *, show_reasoning: bool) -> str:
@@ -83,6 +105,10 @@ def _post_transcript(
     system: str | None = None,
     reasoning: bool = False,
     show_reasoning: bool = False,
+    *,
+    cancelled: threading.Event | None = None,
+    max_attempts: int = 3,
+    retry_backoff_s: float = 0.5,
 ) -> str:
     user_text = prompt if prompt is not None else prompt_for(style)
     audio_part = {
@@ -119,8 +145,40 @@ def _post_transcript(
             "skip_special_tokens": False,
             "spaces_between_special_tokens": False,
         }
-    response = client.post(url, json=payload, headers=headers)
-    response.raise_for_status()
+    attempt = 0
+    while True:
+        if cancelled is not None and cancelled.is_set():
+            raise RuntimeError("aborted")
+        try:
+            response = client.post(url, json=payload, headers=headers)
+        except httpx.TransportError as exc:
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("aborted") from None
+            if attempt + 1 >= max_attempts:
+                raise
+            delay = retry_backoff_s * (2**attempt)
+            log.warning(
+                "request_retry",
+                attempt=attempt + 1,
+                delay_s=delay,
+                error=type(exc).__name__,
+            )
+            _wait_for_retry(delay, cancelled)
+            attempt += 1
+            continue
+        if response.status_code in _RETRYABLE_STATUS and attempt + 1 < max_attempts:
+            delay = retry_backoff_s * (2**attempt)
+            log.warning(
+                "request_retry",
+                attempt=attempt + 1,
+                delay_s=delay,
+                status_code=response.status_code,
+            )
+            _wait_for_retry(delay, cancelled)
+            attempt += 1
+            continue
+        response.raise_for_status()
+        break
     choice = response.json()["choices"][0]
     message = choice["message"]
     if not isinstance(message, dict):
@@ -148,9 +206,10 @@ def _transcribe_span(
     system: str | None = None,
     reasoning: bool = False,
     show_reasoning: bool = False,
+    cancelled: threading.Event | None = None,
 ) -> str:
     dest = work / f"{label}.wav"
-    slice_pcm(source, dest, start_s, end_s)
+    slice_pcm(source, dest, start_s, end_s, cancelled=cancelled)
     audio_s = _duration_s(dest)
     started = time.monotonic()
     try:
@@ -166,6 +225,7 @@ def _transcribe_span(
             system,
             reasoning,
             show_reasoning,
+            cancelled=cancelled,
         )
     except IncompleteTranscript:
         log.warning("request_cut_off", audio_s=round(audio_s, 3))
@@ -188,6 +248,7 @@ def _transcribe_span(
             prompt=prompt,
             system=system,
             show_reasoning=show_reasoning,
+            cancelled=cancelled,
         )
         right = _transcribe_span(
             client,
@@ -204,6 +265,7 @@ def _transcribe_span(
             prompt=prompt,
             system=system,
             show_reasoning=show_reasoning,
+            cancelled=cancelled,
         )
         return stitch_transcripts([left, right])
     log.info(
@@ -215,17 +277,41 @@ def _transcribe_span(
 
 
 def prepare_language_clip(
-    path: Path, work: Path, *, length_s: float = 10
+    path: Path,
+    work: Path,
+    *,
+    length_s: float = 10,
+    cancelled: threading.Event | None = None,
 ) -> list[tuple[float, float]]:
     if not path.is_file():
         raise FileNotFoundError(f"No file at {path}")
     if length_s <= 0:
         raise ValueError("clip_seconds must be greater than 0")
     wav_path = work / "norm.wav"
-    normalize_to_pcm(path, wav_path, max_seconds=120)
+    normalize_to_pcm(path, wav_path, max_seconds=120, cancelled=cancelled)
     duration_s = _duration_s(wav_path)
-    start_s, end_s = speech_window(duration_s, detect_silences(wav_path), length_s=length_s)
+    silences = (
+        detect_silences(wav_path)
+        if cancelled is None
+        else detect_silences(wav_path, cancelled=cancelled)
+    )
+    start_s, end_s = speech_window(duration_s, silences, length_s=length_s)
     return [(start_s, end_s)]
+
+
+def prepare_question_span(
+    path: Path,
+    work: Path,
+    start_s: float,
+    end_s: float,
+    *,
+    cancelled: threading.Event | None = None,
+) -> list[tuple[float, float]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"No file at {path}")
+    wav_path = work / "norm.wav"
+    normalize_to_pcm(path, wav_path, start_s=start_s, end_s=end_s, cancelled=cancelled)
+    return [(0.0, _duration_s(wav_path))]
 
 
 def prepare_pieces(
@@ -234,13 +320,14 @@ def prepare_pieces(
     *,
     speakers: bool,
     hard_max_s: float = HARD_MAX_S,
+    cancelled: threading.Event | None = None,
 ) -> list[tuple[float, float]]:
     if not path.is_file():
         raise FileNotFoundError(f"No file at {path}")
     wav_path = work / "norm.wav"
-    normalize_to_pcm(path, wav_path)
+    normalize_to_pcm(path, wav_path, cancelled=cancelled)
     duration_s = _duration_s(wav_path)
-    pieces = _pieces_for(wav_path, duration_s, hard_max_s, speakers)
+    pieces = _pieces_for(wav_path, duration_s, hard_max_s, speakers, cancelled=cancelled)
     log.info(
         "pieces_planned",
         pieces=len(pieces),
@@ -269,7 +356,7 @@ def transcribe_prepared_span(
         raise RuntimeError("aborted")
     wav_path = work / "norm.wav"
     if not wav_path.is_file():
-        normalize_to_pcm(source, wav_path)
+        normalize_to_pcm(source, wav_path, cancelled=cancelled)
     headers: dict[str, str] = {}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
@@ -302,6 +389,7 @@ def transcribe_prepared_span(
                 system=system,
                 reasoning=reasoning,
                 show_reasoning=show_reasoning,
+                cancelled=cancelled,
             )
         except Exception:
             if cancelled.is_set():

@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import secrets
 import shutil
@@ -66,7 +67,8 @@ class JobStore:
                 state TEXT NOT NULL,
                 source_path TEXT NOT NULL,
                 result_text TEXT,
-                cancel_requested INTEGER NOT NULL DEFAULT 0
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                settings_json TEXT
             );
             CREATE TABLE IF NOT EXISTS chunks (
                 job_id TEXT NOT NULL,
@@ -78,6 +80,9 @@ class JobStore:
             );
             """
         )
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "settings_json" not in columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN settings_json TEXT")
         self._conn.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
         self._conn.commit()
 
@@ -92,8 +97,9 @@ class JobStore:
                 return Job(row["id"], cached=row["state"] == "done", state=row["state"])
             job_id = "j_" + secrets.token_hex(16)
             self._conn.execute(
-                "INSERT INTO jobs (id, idem_key, state, source_path) VALUES (?, ?, 'queued', ?)",
-                (job_id, key, str(audio)),
+                "INSERT INTO jobs (id, idem_key, state, source_path, settings_json) "
+                "VALUES (?, ?, 'queued', ?, ?)",
+                (job_id, key, str(audio), json.dumps(settings, sort_keys=True)),
             )
             self._conn.commit()
             self._done.setdefault(job_id, threading.Event())
@@ -198,6 +204,24 @@ class JobStore:
             for row in rows
         ]
 
+    def queued_jobs(self) -> list[tuple[str, Path, dict[str, object]]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, source_path, settings_json FROM jobs "
+                "WHERE state = 'queued' AND settings_json IS NOT NULL "
+                "ORDER BY rowid ASC"
+            ).fetchall()
+        found: list[tuple[str, Path, dict[str, object]]] = []
+        for row in rows:
+            try:
+                settings = json.loads(row["settings_json"])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(settings, dict):
+                continue
+            found.append((row["id"], Path(row["source_path"]), settings))
+        return found
+
     def close(self) -> None:
         with self._lock:
             if not self._closed:
@@ -238,18 +262,41 @@ def _joined(store: JobStore, job_id: str) -> str:
     return stitch_transcripts(chunk.text for chunk in store.chunks(job_id))
 
 
+def _call_with_cancel(fn, args: tuple[object, ...], cancelled: threading.Event):
+    params = list(inspect.signature(fn).parameters.values())
+    if any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params):
+        return fn(*args, cancelled)
+    positional = [
+        param
+        for param in params
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) > len(args):
+        return fn(*args, cancelled)
+    if any(
+        param.name == "cancelled" and param.kind == inspect.Parameter.KEYWORD_ONLY
+        for param in params
+    ):
+        return fn(*args, cancelled=cancelled)
+    return fn(*args)
+
+
 def run_job(
     store: JobStore,
     job_id: str,
     pieces: list[tuple[float, float]],
     piece,
     work: Path,
+    *,
+    cancelled: threading.Event | None = None,
 ) -> str:
-    cancelled = store.bind_cancel(job_id)
+    bound = cancelled is None
+    cancel_event = store.bind_cancel(job_id) if cancelled is None else cancelled
     try:
         store.mark_running(job_id)
         for index, (start_s, end_s) in enumerate(pieces):
-            if cancelled.is_set():
+            if cancel_event.is_set():
                 text = _joined(store, job_id)
                 store.mark_cancelled(job_id, text)
                 return text
@@ -257,14 +304,14 @@ def run_job(
             if index < len(already):
                 continue
             try:
-                text = piece(start_s, end_s, cancelled, work)
+                text = piece(start_s, end_s, cancel_event, work)
             except Exception:
-                if cancelled.is_set():
+                if cancel_event.is_set():
                     kept = _joined(store, job_id)
                     store.mark_cancelled(job_id, kept)
                     return kept
                 raise
-            if cancelled.is_set():
+            if cancel_event.is_set():
                 kept = _joined(store, job_id)
                 store.mark_cancelled(job_id, kept)
                 return kept
@@ -273,7 +320,8 @@ def run_job(
         store.finish(job_id, text)
         return text
     finally:
-        store.unbind_cancel(job_id)
+        if bound:
+            store.unbind_cancel(job_id)
 
 
 class Jobs:
@@ -352,6 +400,12 @@ class Jobs:
     def list(self) -> list[dict[str, object]]:
         return self._store.list_jobs()
 
+    def resume_queued(self) -> int:
+        queued = self._store.queued_jobs()
+        for job_id, audio, settings in queued:
+            self._start(job_id, audio, settings)
+        return len(queued)
+
     def close(self) -> None:
         with self._threads_lock:
             threads = list(self._threads.values())
@@ -369,31 +423,46 @@ class Jobs:
                 with self._slot:
                     if self._store.get(job_id).state in {"cancelled", "done", "failed"}:
                         return
+                    cancelled = self._store.bind_cancel(job_id)
                     temp_base: Path | None = None
                     if self._work_root is not None:
                         temp_base = self._work_root / "tmp"
                         temp_base.mkdir(parents=True, exist_ok=True)
                     folder = Path(tempfile.mkdtemp(prefix="nemo-job-", dir=temp_base))
                     try:
+                        if cancelled.is_set():
+                            self._store.mark_cancelled(job_id, _joined(self._store, job_id))
+                            return
+                        self._store.mark_running(job_id)
                         if self._prepare is not None:
-                            self._prepare(audio, settings, folder)
-                        spans = self._plan(audio, settings, folder)
+                            _call_with_cancel(self._prepare, (audio, settings, folder), cancelled)
+                            if cancelled.is_set():
+                                self._store.mark_cancelled(job_id, _joined(self._store, job_id))
+                                return
+                        spans = _call_with_cancel(self._plan, (audio, settings, folder), cancelled)
+                        if cancelled.is_set():
+                            self._store.mark_cancelled(job_id, _joined(self._store, job_id))
+                            return
 
                         def one(
                             start_s: float,
                             end_s: float,
-                            cancelled: threading.Event,
+                            cancel_event: threading.Event,
                             work_path: Path,
                         ) -> str:
                             return self._transcribe_piece(
-                                audio, settings, start_s, end_s, cancelled, work_path
+                                audio, settings, start_s, end_s, cancel_event, work_path
                             )
 
-                        run_job(self._store, job_id, spans, one, folder)
+                        run_job(self._store, job_id, spans, one, folder, cancelled=cancelled)
                     except Exception as exc:
-                        if self._store.get(job_id).state not in {"done", "cancelled", "failed"}:
+                        if cancelled.is_set():
+                            if self._store.get(job_id).state not in {"done", "cancelled", "failed"}:
+                                self._store.mark_cancelled(job_id, _joined(self._store, job_id))
+                        elif self._store.get(job_id).state not in {"done", "cancelled", "failed"}:
                             self._store.fail(job_id, str(exc))
                     finally:
+                        self._store.unbind_cancel(job_id)
                         shutil.rmtree(folder, ignore_errors=True)
 
             thread = threading.Thread(target=work, daemon=True)
