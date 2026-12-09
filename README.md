@@ -6,9 +6,7 @@
 [![MCP](https://img.shields.io/badge/MCP-server-111111.svg)](https://modelcontextprotocol.io)
 [![uv](https://img.shields.io/badge/packaging-uv-DE5FE9.svg)](https://docs.astral.sh/uv/)
 
-**Your agent can read a 300-page PDF. Hand it a three-hour recording and it's stuck.**
-
-Nemotron Transcribe MCP gives agents ears. Point one at a meeting, podcast, interview, or YouTube link, and it can transcribe it, track who said what, translate it, or answer questions about it. It's an [MCP](https://modelcontextprotocol.io) server for NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), running against a vLLM endpoint you host, so **the audio never leaves your machine or LAN.**
+An [MCP](https://modelcontextprotocol.io) server for NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) that lets coding and chat agents work directly with audio. Point it at a local recording or YouTube link to transcribe, label speakers, translate, or answer questions—all against a vLLM endpoint you host, so **your audio never leaves your machine or LAN.**
 
 ## 🎙️ What your agent can do
 
