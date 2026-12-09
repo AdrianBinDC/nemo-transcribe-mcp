@@ -233,7 +233,7 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
         description=(
             "Answer a question about one audio file or one YouTube link. "
             "The model was checked on English speech. "
-            "A recording longer than the reasoning budget is refused. "
+            "A recording longer than about 59 minutes is refused. "
             "Pass start and end, in seconds, for the part you want. "
             "show_reasoning includes the model's reasoning before the answer. "
             "Waits wait_seconds (default 25). If it is still running, returns a job id. "

@@ -11,7 +11,7 @@ All package code lives under `src/nemo_transcribe_mcp/`:
 - `transcribe.py` — vLLM chat-completions client, audio preparation/slicing, cutoff detection (`IncompleteTranscript`), and recursive halving retry.
 - `plan.py` — Chunk planning at silence boundaries, speech-window selection, transcript stitching, and cross-chunk speaker label alignment.
 - `audio.py` — `ffmpeg` helpers for 16 kHz mono 16-bit PCM normalization, PCM slicing, and `silencedetect`.
-- `tokens.py` — Context window math (`65536` context, `12.5` audio tokens/s, `512` token pad) and audio Q&A reasoning-budget span checks (`16384` tokens, ~22 min).
+- `tokens.py` — Context window math (`65536` context, `12.5` audio tokens/s, `512` token pad) and audio Q&A span checks (`QA_MAX_TOKENS = 20480` completion reserve -> `44544` audio tokens, ~59 min).
 - `prompts.py` — Cached loader and formatters for versioned prompt templates in `prompts.yaml`.
 - `languages.py` — Language matrix, locale lookup, translation pair validation, and low-confidence language-ID notes from `languages.yaml`.
 - `youtube.py` — Local path confinement (`AUDIO_ROOT`), YouTube URL parsing, and `yt-dlp` audio caching under `WORK_ROOT`.
@@ -22,7 +22,7 @@ All package code lives under `src/nemo_transcribe_mcp/`:
 ## Model and endpoint constraints
 
 - **Audio format:** Normalize to 16 kHz mono 16-bit PCM (`pcm_s16le`) before upload; send one audio file per request.
-- **Token budget:** `max_tokens = 65536 - ceil(seconds * 12.5) - 512`. Do not send a fixed `16384` for transcription/translation. Audio Q&A uses the model's `16384`-token reasoning budget, which caps a single question span at ~22 minutes.
+- **Token budget:** `max_tokens = 65536 - ceil(seconds * 12.5) - 512`. Do not send a fixed `16384` for transcription/translation. Audio Q&A reserves `QA_MAX_TOKENS = 20480` completion tokens (covering `reasoning_budget = 16384` plus `1024` finish allowance in `thinking_token_budget = 17408` and the final answer), leaving `65536 - 20480 - 512 = 44544` audio tokens (~59.3 min, within the 1-hour single-request limit).
 - **Cutoffs:** `finish_reason == "length"` means the transcript was cut off. Treat it as incomplete (`IncompleteTranscript`), split the span in half, and retry.
 - **Speakers:** Speaker tags are `<spk:0>` .. `<spk:7>` and restart at `0` on every request. The model does not write markdown. Across chunks, match speaker labels over the overlap; mark uncertain joins with `[speaker-join-uncertain]`.
 - **Timestamps:** Word timestamps are not returned by this server. Do not generate SRT or VTT subtitles.
