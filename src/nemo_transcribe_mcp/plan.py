@@ -1,11 +1,18 @@
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import permutations
+from itertools import count, permutations
 
 from nemo_transcribe_mcp.logsetup import get_logger
 
-_SPEAKER = re.compile(r"<spk:(\d)>")
+_SPEAKER = re.compile(r"<spk:(\d+)>")
+_EDGE_PUNCT = re.compile(r"^\W+|\W+$")
 _LOW_CONFIDENCE = 0.6
+_OVERLAP_WINDOW = 100
+_FUZZY_MIN_MATCHES = 3
+_FUZZY_MIN_SIMILARITY = 0.75
+_DP_MATCH = 2
+_DP_GAP = -3
 log = get_logger("plan")
 
 
@@ -85,7 +92,120 @@ def plan_pieces(
     return pieces
 
 
-def stitch_transcripts(parts: list[str]) -> str:
+@dataclass(frozen=True)
+class _Overlap:
+    pairs: tuple[tuple[int, int], ...]
+    right_cut: int
+
+
+def _normalize(word: str) -> str:
+    lowered = word.lower()
+    stripped = _EDGE_PUNCT.sub("", lowered)
+    return stripped or lowered
+
+
+def _fuzzy_overlap(
+    left_tail: list[str],
+    right_head: list[str],
+    left_offset: int,
+) -> _Overlap | None:
+    m = len(left_tail)
+    n = len(right_head)
+    if m < _FUZZY_MIN_MATCHES or n < _FUZZY_MIN_MATCHES:
+        return None
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    trace = [[0] * (n + 1) for _ in range(m + 1)]
+    for j in range(1, n + 1):
+        dp[0][j] = _DP_GAP * j
+        trace[0][j] = 3
+    for i in range(1, m + 1):
+        left_word = left_tail[i - 1]
+        prev_row = dp[i - 1]
+        curr_row = dp[i]
+        curr_trace = trace[i]
+        for j in range(1, n + 1):
+            best = prev_row[j] + _DP_GAP
+            move = 2
+            from_left = curr_row[j - 1] + _DP_GAP
+            if from_left > best:
+                best = from_left
+                move = 3
+            if left_word == right_head[j - 1]:
+                from_diag = prev_row[j - 1] + _DP_MATCH
+                if from_diag >= best:
+                    best = from_diag
+                    move = 1
+            curr_row[j] = best
+            curr_trace[j] = move
+
+    best_overlap: _Overlap | None = None
+    best_key: tuple[int, float, int] = (0, 0.0, -1)
+    last_row = dp[m]
+    last_trace = trace[m]
+    for end_j in range(1, n + 1):
+        score = last_row[end_j]
+        if score < 0 or last_trace[end_j] == 3:
+            continue
+        i, j = m, end_j
+        matched: list[tuple[int, int]] = []
+        while j > 0:
+            move = trace[i][j]
+            if move == 1:
+                matched.append((i - 1, j - 1))
+                i -= 1
+                j -= 1
+            elif move == 2:
+                i -= 1
+            else:
+                j -= 1
+        if len(matched) < _FUZZY_MIN_MATCHES:
+            continue
+        matched.reverse()
+        first_left, first_right = matched[0]
+        last_left, last_right = matched[-1]
+        max_edge_gap = min(3, len(matched) // 2)
+        if m - 1 - last_left > max_edge_gap or first_right > max_edge_gap:
+            continue
+        suffix_len = m - first_left
+        prefix_len = last_right + 1
+        similarity = (2 * len(matched)) / (suffix_len + prefix_len)
+        if similarity < _FUZZY_MIN_SIMILARITY:
+            continue
+        key = (len(matched), similarity, score)
+        if key > best_key:
+            best_key = key
+            best_overlap = _Overlap(
+                pairs=tuple((left_offset + li, ri) for li, ri in matched),
+                right_cut=last_right + 1,
+            )
+    return best_overlap
+
+
+def _find_overlap(left: list[str], right: list[str]) -> _Overlap:
+    if not left or not right:
+        return _Overlap((), 0)
+    left_offset = max(0, len(left) - _OVERLAP_WINDOW)
+    left_tail = [_normalize(word) for word in left[left_offset:]]
+    right_head = [_normalize(word) for word in right[:_OVERLAP_WINDOW]]
+    limit = min(len(left_tail), len(right_head))
+    exact = _Overlap((), 0)
+    for size in range(limit, 0, -1):
+        if left_tail[-size:] == right_head[:size]:
+            start_left = len(left) - size
+            exact = _Overlap(
+                pairs=tuple((start_left + idx, idx) for idx in range(size)),
+                right_cut=size,
+            )
+            break
+    if exact.right_cut == limit:
+        return exact
+    fuzzy = _fuzzy_overlap(left_tail, right_head, left_offset)
+    if fuzzy is not None and len(fuzzy.pairs) > len(exact.pairs):
+        return fuzzy
+    return exact
+
+
+def stitch_transcripts(parts: Iterable[str]) -> str:
     joined = ""
     for part in parts:
         text = part.strip()
@@ -99,14 +219,9 @@ def stitch_transcripts(parts: list[str]) -> str:
             continue
         left = joined.split()
         right = text.split()
-        limit = min(30, len(left), len(right))
-        overlap = 0
-        for size in range(limit, 0, -1):
-            if left[-size:] == right[:size]:
-                overlap = size
-                break
-        if overlap:
-            rest = " ".join(right[overlap:])
+        overlap = _find_overlap(left, right)
+        if overlap.right_cut:
+            rest = " ".join(right[overlap.right_cut :])
             joined = f"{joined} {rest}".rstrip()
         else:
             joined = f"{joined}\n{text}"
@@ -116,32 +231,26 @@ def stitch_transcripts(parts: list[str]) -> str:
 def _stream(text: str) -> list[tuple[str | None, str]]:
     speaker: str | None = None
     rows: list[tuple[str | None, str]] = []
-    for token in text.split():
-        match = _SPEAKER.fullmatch(token)
-        if match:
-            speaker = match.group(1)
+    for index, chunk in enumerate(_SPEAKER.split(text)):
+        if index % 2 == 1:
+            speaker = chunk
             continue
-        rows.append((speaker, token))
+        for word in chunk.split():
+            rows.append((speaker, word))
     return rows
-
-
-def _overlap_size(left: list[tuple[str | None, str]], right: list[tuple[str | None, str]]) -> int:
-    limit = min(30, len(left), len(right))
-    for size in range(limit, 0, -1):
-        if [word for _, word in left[-size:]] == [word for _, word in right[:size]]:
-            return size
-    return 0
 
 
 def _assignment(
     left: list[tuple[str | None, str]],
     right: list[tuple[str | None, str]],
-    size: int,
+    pairs: tuple[tuple[int, int], ...],
 ) -> tuple[dict[str, str] | None, float]:
-    if size == 0:
+    if not pairs:
         return None, 0.0
     counts: dict[tuple[str, str], int] = {}
-    for (left_speaker, _), (right_speaker, _) in zip(left[-size:], right[:size], strict=True):
+    for left_index, right_index in pairs:
+        left_speaker = left[left_index][0]
+        right_speaker = right[right_index][0]
         if left_speaker is None or right_speaker is None:
             continue
         key = (right_speaker, left_speaker)
@@ -194,20 +303,18 @@ def _assignment(
 
 def _fresh(used: set[str], mapping: dict[str, str]) -> str:
     taken = used | set(mapping.values())
-    for number in range(8):
-        label = str(number)
-        if label not in taken:
-            return label
-    raise ValueError("more than 8 speakers")
+    return next(str(number) for number in count() if str(number) not in taken)
 
 
 def _render(
     stream: list[tuple[str | None, str]],
     mapping: dict[str, str] | None,
     used: set[str],
+    *,
+    initial_speaker: str | None = None,
 ) -> str:
     tokens: list[str] = []
-    current: str | None = None
+    current = initial_speaker
     for speaker, word in stream:
         if speaker is None:
             tokens.append(word)
@@ -230,9 +337,9 @@ def _render(
 def _stitch_speakers(left_text: str, right_text: str) -> str:
     left = _stream(left_text)
     right = _stream(right_text)
-    size = _overlap_size(left, right)
-    mapping, confidence = _assignment(left, right, size)
-    remainder = right[size:]
+    overlap = _find_overlap([word for _, word in left], [word for _, word in right])
+    mapping, confidence = _assignment(left, right, overlap.pairs)
+    remainder = right[overlap.right_cut :]
     if mapping is None:
         log.warning("speaker_join_uncertain", confidence=round(confidence, 2))
         rest = _render(remainder, None, set())
@@ -241,7 +348,13 @@ def _stitch_speakers(left_text: str, right_text: str) -> str:
             return f"{left_text}\n{marker}\n{rest}"
         return f"{left_text}\n{marker}"
     log.info("speaker_map", confidence=round(confidence, 2))
-    rest = _render(remainder, dict(mapping), set(_SPEAKER.findall(left_text)))
+    trailing_speaker = left[-1][0] if left else None
+    rest = _render(
+        remainder,
+        dict(mapping),
+        set(_SPEAKER.findall(left_text)),
+        initial_speaker=trailing_speaker,
+    )
     if not rest:
         return left_text
     return f"{left_text} {rest}".rstrip()

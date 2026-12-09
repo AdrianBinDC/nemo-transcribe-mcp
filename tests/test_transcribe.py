@@ -428,6 +428,76 @@ def test_a_cut_off_piece_is_split_and_sent_again(tmp_path: Path) -> None:
     assert len(calls) == 3
 
 
+def test_cut_off_split_preserves_system_prompt_and_overlaps_halves(tmp_path: Path) -> None:
+    source = tmp_path / "long.wav"
+    with wave.open(str(source), "w") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 16000 * 40)
+    work = tmp_path / "work"
+    work.mkdir()
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            content = "partial"
+            finish = "length"
+        elif len(calls) == 2:
+            content = "<spk:0> opening words <spk:1> shared overlap phrase"
+            finish = "stop"
+        else:
+            content = "<spk:4> shared overlap phrase continues <spk:5> closing words"
+            finish = "stop"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": finish,
+                    }
+                ]
+            },
+        )
+
+    text = transcribe_prepared_span(
+        source,
+        work,
+        0.0,
+        40.0,
+        config=SPARK,
+        cancelled=threading.Event(),
+        style="verbatim",
+        system="Preserve domain terminology.",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert text == (
+        "<spk:0> opening words <spk:1> shared overlap phrase continues <spk:2> closing words"
+    )
+    assert len(calls) == 3
+    for request in calls:
+        body = json.loads(request.content)
+        assert body["messages"][0] == {
+            "role": "system",
+            "content": "Preserve domain terminology.",
+        }
+
+    def sent_duration_s(request: httpx.Request) -> float:
+        body = json.loads(request.content)
+        encoded = body["messages"][1]["content"][1]["audio_url"]["url"].removeprefix(
+            "data:audio/wav;base64,"
+        )
+        with wave.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+            return sent.getnframes() / sent.getframerate()
+
+    # 40 s span splits at 20 s: left is [0, 20] (20 s), right overlaps 10 s -> [10, 40] (30 s).
+    assert sent_duration_s(calls[1]) == pytest.approx(20.0, abs=0.1)
+    assert sent_duration_s(calls[2]) == pytest.approx(30.0, abs=0.1)
+
+
 def test_a_question_sends_the_reasoning_preset(tmp_path: Path) -> None:
     source = tmp_path / "note.wav"
     _one_second_wav(source)

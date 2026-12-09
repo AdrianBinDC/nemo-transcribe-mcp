@@ -92,3 +92,90 @@ def test_an_uncertain_speaker_join_is_marked_and_not_remapped() -> None:
     )
 
     assert tied == "<spk:0> alpha alpha\n[speaker-join-uncertain 0.00]\n<spk:2> extra"
+
+
+def test_stitch_handles_overlaps_longer_than_thirty_words() -> None:
+    overlap = [f"word{i}" for i in range(45)]
+    left = " ".join(["lead0", "lead1", *overlap])
+    right = " ".join([*overlap, "tail0", "tail1"])
+
+    assert stitch_transcripts([left, right]) == " ".join(
+        ["lead0", "lead1", *overlap, "tail0", "tail1"]
+    )
+
+
+def test_stitch_ignores_case_and_punctuation_at_the_join() -> None:
+    left = "Welcome back, everyone! How are you?"
+    right = "everyone how are you doing today."
+
+    assert stitch_transcripts([left, right]) == "Welcome back, everyone! How are you? doing today."
+
+
+def test_fuzzy_overlap_handles_clipped_leading_word_and_asr_edit() -> None:
+    left = "Today we welcome everyone to the podcast about neural networks"
+    right = "come everyone to a podcast about neural networks and speech models"
+
+    assert (
+        stitch_transcripts([left, right])
+        == "Today we welcome everyone to the podcast about neural networks and speech models"
+    )
+
+
+def test_fuzzy_overlap_beats_spurious_single_word_exact_match() -> None:
+    left = "we talked about the quick brown fox jumps over the"
+    right = "the quick brown fox jumped over the fence"
+
+    assert (
+        stitch_transcripts([left, right])
+        == "we talked about the quick brown fox jumps over the fence"
+    )
+
+
+def test_fuzzy_overlap_does_not_false_match_unrelated_chunks_with_stopwords() -> None:
+    left = "the man went to the store and bought bread for dinner"
+    right = "the woman went to the park and watched birds in trees"
+
+    assert stitch_transcripts([left, right]) == f"{left}\n{right}"
+
+
+def test_fuzzy_overlap_aligns_speakers_across_asr_edit_without_duplicate_tag() -> None:
+    left = "<spk:0> Welcome back to the show, <spk:1> thanks for having me on today."
+    right = "<spk:3> welcome back to a show <spk:2> thanks for having me on today it is great"
+
+    stitched = stitch_transcripts([left, right])
+
+    assert stitched == (
+        "<spk:0> Welcome back to the show, <spk:1> thanks for having me on today. it is great"
+    )
+
+
+def test_attached_speaker_tags_are_parsed_and_stitched() -> None:
+    left = "<spk:0>Hello there.<spk:1>How are you?"
+    right = "<spk:3>How are you?<spk:4>Doing well."
+
+    assert (
+        stitch_transcripts([left, right])
+        == "<spk:0>Hello there.<spk:1>How are you? <spk:2> Doing well."
+    )
+
+
+def test_continuing_speaker_across_join_does_not_repeat_speaker_tag() -> None:
+    left = "<spk:0> alpha bravo <spk:1> charlie delta"
+    right = "<spk:4> charlie delta echo <spk:5> foxtrot"
+
+    assert stitch_transcripts([left, right]) == (
+        "<spk:0> alpha bravo <spk:1> charlie delta echo <spk:2> foxtrot"
+    )
+
+
+def test_more_than_eight_cumulative_speakers_allocates_new_labels() -> None:
+    first = " ".join(f"<spk:{i}> voice{i} word{i}" for i in range(8))
+    second = "<spk:0> voice7 word7 <spk:1> voice8 word8 <spk:2> voice9 word9"
+    third = "<spk:0> voice9 word9 <spk:1> voice10 word10"
+
+    stitched = stitch_transcripts([first, second, third])
+
+    assert "<spk:8> voice8 word8" in stitched
+    assert "<spk:9> voice9 word9" in stitched
+    assert "<spk:10> voice10 word10" in stitched
+    assert "[speaker-join-uncertain" not in stitched

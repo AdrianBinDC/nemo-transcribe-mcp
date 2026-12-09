@@ -21,6 +21,7 @@ from nemo_transcribe_mcp.prompts import prompt_for
 from nemo_transcribe_mcp.tokens import output_token_cap
 
 HARD_MAX_S = 3300
+SPLIT_OVERLAP_S = 10.0
 log = get_logger("transcribe")
 
 
@@ -171,6 +172,7 @@ def _transcribe_span(
         if not can_split or reasoning:
             raise
         mid_s = start_s + (end_s - start_s) / 2
+        overlap_s = min(SPLIT_OVERLAP_S, (mid_s - start_s) / 2)
         left = _transcribe_span(
             client,
             config,
@@ -184,6 +186,8 @@ def _transcribe_span(
             can_split=False,
             style=style,
             prompt=prompt,
+            system=system,
+            show_reasoning=show_reasoning,
         )
         right = _transcribe_span(
             client,
@@ -192,12 +196,14 @@ def _transcribe_span(
             headers,
             source,
             work,
-            mid_s,
+            mid_s - overlap_s,
             end_s,
             f"{label}b",
             can_split=False,
             style=style,
             prompt=prompt,
+            system=system,
+            show_reasoning=show_reasoning,
         )
         return stitch_transcripts([left, right])
     log.info(
