@@ -68,3 +68,5 @@ Set `NEMOTRON_MAX_CONCURRENCY` (default `1`) to match or stay below the vLLM ser
 - **JSON or text logs** with bearer tokens and secrets redacted.
 - **`init` and `doctor`** commands for configuration and endpoint checks.
 - **Local path confinement** through `AUDIO_ROOT`; YouTube audio is cached under `WORK_ROOT`.
+
+For wall-time expectations under load (Q&A vs `transcribe`, GPU sharing, payload size), see [performance.md](performance.md).
