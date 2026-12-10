@@ -781,36 +781,47 @@ def test_concurrent_transcribe_prepared_span_normalizes_once(
     assert transcribe_mod._NORM_LOCKS == {}
 
 
-def test_transcribe_file_parallel_chunks_preserve_order(tmp_path: Path) -> None:
+def test_transcribe_file_parallel_chunks_preserve_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemo_transcribe_mcp import transcribe as transcribe_mod
+
     source = tmp_path / "show.wav"
     _gap_wav(source)
-    second_done = threading.Event()
     guard = threading.Lock()
     active = 0
     peak = 0
+    two_running = threading.Event()
+    real_span = transcribe_mod._transcribe_span
+
+    def concurrent_span(*args: object, **kwargs: object) -> str:
+        nonlocal active, peak
+        # Measure worker overlap here. httpx.MockTransport can serialize
+        # handler entry on a shared Client, which made a peak==2 assert flake.
+        with guard:
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                two_running.set()
+        assert two_running.wait(2.0)
+        time.sleep(0.03)
+        try:
+            return real_span(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(transcribe_mod, "_transcribe_span", concurrent_span)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal active, peak
         body = json.loads(request.content)
         encoded = body["messages"][0]["content"][1]["audio_url"]["url"].removeprefix(
             "data:audio/wav;base64,"
         )
         with wave.open(io.BytesIO(base64.b64decode(encoded))) as sent:
             duration_s = sent.getnframes() / sent.getframerate()
-        with guard:
-            active += 1
-            peak = max(peak, active)
-        try:
-            # First piece is ~4.5s, second piece is ~3.5s. Hold the first so the second returns first.
-            if duration_s > 4.0:
-                second_done.wait(2)
-                text = "first piece"
-            else:
-                text = "second piece"
-                second_done.set()
-        finally:
-            with guard:
-                active -= 1
+        # First planned piece is ~4.5s, second is ~3.5s.
+        text = "first piece" if duration_s > 4.0 else "second piece"
         return httpx.Response(
             200,
             json={
