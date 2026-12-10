@@ -27,10 +27,14 @@ def question_span(
         start, end = 0.0, duration_s
     else:
         start, end = float(start_s), float(end_s)
-        if start < 0 or end <= start:
-            raise ValueError("end must be after start")
+        if start < 0:
+            raise ValueError("start must be 0 or more")
+        if start >= duration_s:
+            raise ValueError("start is past the end of the file")
         if end > duration_s:
-            raise ValueError("end is past the end of the file")
+            end = duration_s
+        if end <= start:
+            raise ValueError("end must be after start")
     if audio_token_count(end - start) > QA_AUDIO_BUDGET_TOKENS:
         raise ValueError(
             "This recording is too long to answer in one pass. Pass start and end for the part you want."

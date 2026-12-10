@@ -108,6 +108,7 @@ See the [full tool reference](docs/tools.md) for inputs, defaults, styles, and t
 ## Go deeper
 
 - [Architecture and long-audio handling](docs/architecture.md): chunking, speaker matching, token budgets, retries, and job durability.
+- [Performance notes](docs/performance.md): where time goes under load, Q&A vs transcribe, and follow-ups.
 - [Language matrix](docs/languages.md): transcription, translation, and language-ID support.
 - [Tool reference](docs/tools.md): every input, output, style, and job operation.
 

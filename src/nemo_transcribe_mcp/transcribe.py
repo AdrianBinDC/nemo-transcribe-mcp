@@ -228,8 +228,16 @@ def _post_transcript(
     message = choice["message"]
     if not isinstance(message, dict):
         raise TypeError("model content was not text")
+    finish_reason = choice.get("finish_reason")
+    content = message.get("content")
+    if not isinstance(content, str):
+        if finish_reason == "length":
+            reasoning = message.get("reasoning_content")
+            partial = reasoning.strip() if isinstance(reasoning, str) else ""
+            raise IncompleteTranscript(partial)
+        raise TypeError("model content was not text")
     text = answer_text(message, show_reasoning=show_reasoning)
-    if choice.get("finish_reason") == "length":
+    if finish_reason == "length":
         raise IncompleteTranscript(text)
     return text
 
