@@ -38,6 +38,18 @@ def test_a_question_keeps_the_requested_part() -> None:
     assert question_span(4000, 0, 3563.52) == (0.0, 3563.52)
 
 
+def test_a_question_clamps_end_past_the_file() -> None:
+    assert question_span(100.0, 10.0, 999.0) == (10.0, 100.0)
+    assert question_span(100.0, 0.0, 100.5) == (0.0, 100.0)
+
+
+def test_a_question_rejects_start_past_the_file() -> None:
+    with pytest.raises(ValueError, match="start is past the end"):
+        question_span(100.0, 100.0, 120.0)
+    with pytest.raises(ValueError, match="start is past the end"):
+        question_span(100.0, 101.0, 120.0)
+
+
 def test_a_question_about_a_long_file_asks_for_a_part() -> None:
     # 3564 s -> 44550 audio tokens > 44544 budget (and 60 min = 3600 s -> 45000).
     with pytest.raises(ValueError, match="start and end"):

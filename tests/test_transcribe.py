@@ -557,6 +557,78 @@ def test_show_reasoning_keeps_the_model_reasoning() -> None:
     assert answer_text(message, show_reasoning=True) == "The host says FedEx.\n\nFedEx."
 
 
+def test_length_cutoff_with_null_content_is_incomplete(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning_content": "Still thinking about the clip.",
+                        },
+                        "finish_reason": "length",
+                    }
+                ]
+            },
+        )
+
+    with pytest.raises(IncompleteTranscript, match="cut off") as raised:
+        transcribe_prepared_span(
+            source,
+            tmp_path,
+            0.0,
+            1.0,
+            config=SPARK,
+            cancelled=threading.Event(),
+            style="audio_qa",
+            prompt="What was said?",
+            system="Answer directly.",
+            reasoning=True,
+            transport=httpx.MockTransport(handler),
+        )
+    assert raised.value.text == "Still thinking about the clip."
+
+
+def test_null_content_without_cutoff_stays_a_type_error(tmp_path: Path) -> None:
+    source = tmp_path / "note.wav"
+    _one_second_wav(source)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": None},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    with pytest.raises(TypeError, match="model content was not text"):
+        transcribe_prepared_span(
+            source,
+            tmp_path,
+            0.0,
+            1.0,
+            config=SPARK,
+            cancelled=threading.Event(),
+            style="audio_qa",
+            prompt="What was said?",
+            reasoning=True,
+            transport=httpx.MockTransport(handler),
+        )
+
+
 def test_missing_file_names_the_path(tmp_path: Path) -> None:
     missing = tmp_path / "nope.wav"
     with pytest.raises(FileNotFoundError, match="nope.wav"):
