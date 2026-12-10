@@ -93,9 +93,9 @@ mcp_servers:
 
 | Tool                | What it does                                                            |
 | ------------------- | ----------------------------------------------------------------------- |
-| `transcribe`        | Speech to text, with optional speaker labels and four transcript styles |
+| `transcribe`        | Speech to text (use this for full-episode summary, then summarize text) |
 | `translate`         | Translate speech with English on either side                            |
-| `ask_about_audio`   | Answer a question about a clip or a selected time range                 |
+| `ask_about_audio`   | Short Q&A on a clip or time range (not full-episode summary)            |
 | `identify_language` | Identify the spoken language from a short speech sample                 |
 | `list_languages`    | Return the language and translation support matrix                      |
 | `get_job_status`    | Check a background job, optionally waiting for it to finish             |
@@ -115,7 +115,7 @@ See the [full tool reference](docs/tools.md) for inputs, defaults, styles, and t
 
 - No word timestamps yet, so no SRT/VTT output.
 - Not yet exposed: vocabulary hints, nearest-speaker-only transcription, and PII tagging.
-- Audio Q&A was only evaluated in English and accepts spans up to about 59 minutes.
+- Audio Q&A was only evaluated in English, does not auto-chunk, and accepts spans up to about 59 minutes. For full-episode summary, transcribe first.
 
 ## Development
 

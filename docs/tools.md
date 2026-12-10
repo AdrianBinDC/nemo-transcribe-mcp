@@ -2,6 +2,8 @@
 
 All `path` inputs accept a local audio file or a YouTube link. Long-running tools wait up to `wait_seconds` (default 25), then return a job id if the work is still running.
 
+For a full-episode summary or topics list, call `transcribe` (prefer `style clean`), then summarize from `get_job_result` text. Do not use `ask_about_audio` for that workflow: it answers one short question about a clip or known range and does not auto-chunk long files. `transcribe` and `translate` cut long audio at pauses and send pieces.
+
 ## Transcription and understanding
 
 ### `transcribe`
@@ -10,7 +12,7 @@ All `path` inputs accept a local audio file or a YouTube link. Long-running tool
 transcribe(path, speakers=0, style="verbatim", wait_seconds=25)
 ```
 
-Returns a transcript or a job id.
+Returns a transcript or a job id. Prefer this for full-episode summary or topics (then summarize the transcript text).
 
 | Input          | Values                                            | Notes                                                                                           |
 | -------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -40,7 +42,7 @@ Returns a translation or a job id. Exactly one side must be English; English-to-
 ask_about_audio(path, question, start=None, end=None, show_reasoning=False, wait_seconds=25)
 ```
 
-Returns an answer or a job id. Pass both `start` and `end`, or neither; they are times in seconds. The selected span can be at most about 59 minutes. Set `show_reasoning` to include the model's reasoning before the answer. Audio Q&A was only evaluated in English.
+Returns an answer or a job id. Use for one short question about a clip or a known time range—not for full-episode summary or topics (use `transcribe` first). Pass both `start` and `end`, or neither; they are times in seconds. Does not auto-chunk: the selected span can be at most about 59 minutes. Set `show_reasoning` to include the model's reasoning before the answer. Audio Q&A was only evaluated in English.
 
 ### `identify_language`
 

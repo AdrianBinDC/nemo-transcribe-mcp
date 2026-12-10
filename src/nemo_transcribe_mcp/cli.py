@@ -117,8 +117,12 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
             "English can be written in a non-English supported language. "
             "identify_language names the spoken language from a short stretch of speech. "
             "list_languages shows each language and how strong the support is. "
-            "ask_about_audio answers one question about English speech. "
-            "A long recording is cut at a pause and sent in pieces. "
+            "For a full-episode summary or topics list, call transcribe "
+            "(prefer style clean), then summarize from get_job_result text. "
+            "ask_about_audio answers one short question about English speech "
+            "in a clip or a known time range (about 59 minutes max). "
+            "It does not auto-chunk long files. "
+            "transcribe and translate cut a long file at a pause and send pieces. "
             "If the call is still running, it returns a job id. "
             "Call get_job_status, then get_job_result. Do not poll in a loop. "
             "This server writes a transcript. For SRT or VTT, use another model."
@@ -170,6 +174,8 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
     @server.tool(
         description=(
             "Speech to text for one audio file or one YouTube link. "
+            "Use this for full-episode summary or topics: transcribe first "
+            "(prefer style clean), then summarize the transcript text. "
             "style verbatim, the default, keeps every word, including fillers. "
             "style clean drops fillers and accidental repetitions and keeps the other words. "
             "style technical keeps emails, URLs, file paths, commands, and IDs exactly. "
@@ -262,10 +268,12 @@ def build_server(jobs: Jobs, config: Config, fetch_youtube=None) -> MCPServer:
 
     @server.tool(
         description=(
-            "Answer a question about one audio file or one YouTube link. "
+            "Answer one short question about a clip or a known time range. "
+            "Do not use this for a full-episode summary or topics list; "
+            "use transcribe (prefer style clean) and summarize the transcript instead. "
             "The model was checked on English speech. "
-            "A recording longer than about 59 minutes is refused. "
-            "Pass start and end, in seconds, for the part you want. "
+            "Does not auto-chunk: a span longer than about 59 minutes is refused. "
+            "Pass start and end, in seconds, for the part you want, or omit both. "
             "show_reasoning includes the model's reasoning before the answer. "
             "Waits wait_seconds (default 25). If it is still running, returns a job id. "
             "Tell the user, then call get_job_status. Do not poll in a loop."
